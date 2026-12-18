@@ -1,0 +1,31 @@
+# A merged pull request closes the issues its text names ("Fixes #N", "Closes #N", "Resolves #N"), whatever
+# its base: next/queue never closes them (GitHub closes only on the default branch). "Refs #N" closes nothing. No
+# checkout and no repo code: the script below is all it runs, with issues: write only.
+name: close-on-merge
+on:
+  pull_request:
+    types: [closed]
+permissions:
+  issues: write
+jobs:
+  close:
+    if: github.event.pull_request.merged
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const { owner, repo } = context.repo;
+            const wanted = [...String(pr.body ?? "").matchAll(/\b(?:fix(?:e[sd])?|close[sd]?|resolve[sd]?):?[ \t]+#(\d+)/gi)].map((m) => Number(m[1]));
+            for (const n of [...new Set(wanted)]) {
+              try {
+                const { data } = await github.rest.issues.get({ owner, repo, issue_number: n });
+                if (data.pull_request || data.state !== "open") continue;
+                await github.rest.issues.createComment({ owner, repo, issue_number: n, body: `Merged in #${pr.number} (${pr.merge_commit_sha.slice(0, 7)}); ships in the next release.` });
+                await github.rest.issues.update({ owner, repo, issue_number: n, state: "closed", state_reason: "completed" });
+              } catch (e) {
+                core.warning(`#${n}: ${e.message}`);
+              }
+            }
