@@ -1,0 +1,18 @@
+# Review events run the PR's copy of a workflow, so they must not judge the PR (PERF-59). This run does
+# nothing; when it ends, merge-policy.yml (main's copy, through workflow_run) judges the PR again.
+name: merge-policy-relay
+
+on:
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+  pull_request_review_comment:
+    types: [created, edited, deleted]
+
+permissions: {}
+
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - run: echo "Review activity; merge-policy judges this PR again when this run ends."

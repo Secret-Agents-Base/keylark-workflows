@@ -1,0 +1,45 @@
+# Merge policy (PERF-59; this repo PERF-214, keylark-workflows): judges each PR by Ward's five merge rules, posts the
+# `merge-policy` status on its head with the merge App, and turns on auto-merge (squash) for an agent's PR that passes.
+# The rules and the trigger choice are in ent-commons (.github/workflows/merge-policy.yml, bin/merge_policy.py);
+# changes to them are PRs there, and the pin below freezes them. pull_request_target, workflow_run and issue_comment
+# run main's copy of this file, so a PR can't change what judges it. Review events reach it through
+# merge-policy-relay.yml.
+# Only the merge App's two secrets are passed, by name, never `secrets: inherit`. They live in the environment
+# `merge-policy` (main only), which ent-commons' onboarding sets up.
+#
+# GitHub has no Actions trigger for resolving a review thread. If the last thread is resolved after everything else,
+# judge the PR again with this workflow's dispatch, giving the PR's number.
+name: merge-policy
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited, ready_for_review, labeled, unlabeled]
+  workflow_run:
+    # The workflow that makes the required check (ci.yml, named ci), and the review relay.
+    workflows: [ci, merge-policy-relay]
+    types: [completed]
+  issue_comment:
+    # A PR comment resets a reviewer's `merge-policy: clear` review.
+    types: [created, edited, deleted]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: PR number to judge again
+        required: true
+
+permissions:
+  contents: read
+  pull-requests: read
+  checks: read
+  issues: read # the merge train lists its label's PRs (GET /issues)
+  statuses: write
+
+jobs:
+  policy:
+    uses: Secret-Agents-Base/ent-commons/.github/workflows/merge-policy.yml@ed1f8c4ca0b3bcbf52d8337e677cd4ef0f6c39a2 # ent-commons #764, after #763 (a repo the judge's lists don't name holds every PR for the owner)
+    with:
+      # Rule 2: ci.yml's job `test`, which passes only when every other job there passed.
+      required-checks: test
+    secrets:
+      MERGE_APP_ID: ${{ secrets.MERGE_APP_ID }}
+      MERGE_APP_PRIVATE_KEY: ${{ secrets.MERGE_APP_PRIVATE_KEY }}
