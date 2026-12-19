@@ -128,6 +128,8 @@ class ShapeTest(unittest.TestCase):
         self.assertEqual(app["with"]["app-id"], "${{ secrets.RELEASE_APP_ID }}")
         self.assertEqual(app["with"]["private-key"], "${{ secrets.RELEASE_APP_PRIVATE_KEY }}")
         self.assertEqual(app["if"], "steps.version.outputs.release == 'true'")
+        perms = {k: v for k, v in app["with"].items() if k.startswith("permission-")}
+        self.assertEqual(perms, {"permission-contents": "write", "permission-workflows": "write"})
 
     def test_it_releases_the_commit_ci_passed_on_and_checks_it_is_mains_head(self):
         steps = load()["jobs"]["release"]["steps"]

@@ -126,6 +126,8 @@ jobs:
           app-id: ${{ secrets.RELEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
           permission-contents: write
+          # GitHub refuses an App's tag on a commit that carries workflow files without it; every release here does.
+          permission-workflows: write
 
       - name: Make the release and move the major tag
         if: steps.version.outputs.release == 'true'
