@@ -106,7 +106,8 @@ class CheckManifestTest(unittest.TestCase):
     def test_a_customers_app_may_not_take_keylarks_slug_prefix(self) -> None:
         def named(slug: str, **over: object) -> dict:
             return GOOD_MANIFEST | {"slug": slug, "permissions": []} | over
-        words = "starts with keylark-, which is kept for Keylark's own apps"
+        words = "is kept for Keylark's own apps"
+        self.assert_refused(self.check(named("keylark"), slug="keylark"), words)
         self.assert_refused(self.check(named("keylark-hello"), slug="keylark-hello"), words)
         self.assert_refused(self.check(named("keylark-hello", publisher="customer"), slug="keylark-hello"), words)
         v1 = named("keylark-hello", manifest_version=1, licence="example.app.hello")
@@ -116,6 +117,14 @@ class CheckManifestTest(unittest.TestCase):
                          (named("keylarkish"), "keylarkish")):
             with self.subTest(slug=slug):
                 result = self.check(ok, slug=slug)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_customers_app_may_not_name_a_keylark_apps_licence(self) -> None:
+        for version in (0, 1):
+            with self.subTest(version=version):
+                m = {k: v for k, v in GOOD_MANIFEST.items() if k != "display"} | {"manifest_version": version}
+                self.assert_refused(self.check(m | {"licence": "keylark.app.hello"}), "is a Keylark app's licence")
+                result = self.check(m | {"licence": "example.app.hello"})
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_an_unknown_manifest_version_is_refused(self) -> None:

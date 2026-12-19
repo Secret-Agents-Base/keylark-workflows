@@ -266,9 +266,13 @@ jobs:
               errors.append(f"kind is {m['kind']!r}, not 'app'.")
           if "slug" in m and m["slug"] != slug:
               errors.append(f"slug is {m['slug']!r}, but the workflow was called with slug {slug!r}.")
-          # The register keeps this prefix for the apps in Keylark's catalogue, on every manifest version.
-          if str(m.get("slug", "")).startswith("keylark-") and m.get("publisher", "customer") != "keylark":
-              errors.append(f"slug {m['slug']!r} starts with keylark-, which is kept for Keylark's own apps: choose another.")
+          # The register keeps these for the apps in Keylark's catalogue, on every manifest version.
+          if m.get("publisher", "customer") != "keylark":
+              if re.match(r"keylark(-|$)", str(m.get("slug", ""))):
+                  errors.append(f"slug {m['slug']!r} is kept for Keylark's own apps (keylark, and keylark-...): choose another.")
+              # A v2 customer's app has no licence at all, refused above.
+              if mv in (0, 1) and str(m.get("licence", "")).startswith("keylark.app."):
+                  errors.append(f"licence {m['licence']!r} is a Keylark app's licence: name your own app's, <publisher>.app.{slug}.")
           if m.get("display", "embedded") != display:
               errors.append(f"display is {m.get('display', 'embedded')!r}, but the workflow was called with display {display!r}.")
           version = m.get("version", "")
