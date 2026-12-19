@@ -266,6 +266,9 @@ jobs:
               errors.append(f"kind is {m['kind']!r}, not 'app'.")
           if "slug" in m and m["slug"] != slug:
               errors.append(f"slug is {m['slug']!r}, but the workflow was called with slug {slug!r}.")
+          # The register keeps this prefix for the apps in Keylark's catalogue, on every manifest version.
+          if str(m.get("slug", "")).startswith("keylark-") and m.get("publisher", "customer") != "keylark":
+              errors.append(f"slug {m['slug']!r} starts with keylark-, which is kept for Keylark's own apps: choose another.")
           if m.get("display", "embedded") != display:
               errors.append(f"display is {m.get('display', 'embedded')!r}, but the workflow was called with display {display!r}.")
           version = m.get("version", "")

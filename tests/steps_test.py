@@ -103,6 +103,21 @@ class CheckManifestTest(unittest.TestCase):
         v0 = GOOD_MANIFEST | {"manifest_version": 0, "licence": "example.app.hello"}
         self.assert_refused(self.check(v0), "display is not a field of manifest_version 0")
 
+    def test_a_customers_app_may_not_take_keylarks_slug_prefix(self) -> None:
+        def named(slug: str, **over: object) -> dict:
+            return GOOD_MANIFEST | {"slug": slug, "permissions": []} | over
+        words = "starts with keylark-, which is kept for Keylark's own apps"
+        self.assert_refused(self.check(named("keylark-hello"), slug="keylark-hello"), words)
+        self.assert_refused(self.check(named("keylark-hello", publisher="customer"), slug="keylark-hello"), words)
+        v1 = named("keylark-hello", manifest_version=1, licence="example.app.hello")
+        self.assert_refused(self.check(v1, slug="keylark-hello"), words)
+        # Whether a Keylark app is in the catalogue is the register's to say; a slug that only resembles it is free.
+        for ok, slug in ((named("keylark-hello", publisher="keylark", licence="keylark.app.hello"), "keylark-hello"),
+                         (named("keylarkish"), "keylarkish")):
+            with self.subTest(slug=slug):
+                result = self.check(ok, slug=slug)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_an_unknown_manifest_version_is_refused(self) -> None:
         self.assert_refused(self.check(GOOD_MANIFEST | {"manifest_version": 3}), "knows 0, 1 and 2")
 
