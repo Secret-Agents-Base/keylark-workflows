@@ -1,0 +1,67 @@
+# This repo's own check. It uses no secret, signs in to nothing and pushes nothing. The merge check requires the
+# `test` job, which passes only when every other job here passed: the workflows lint clean, their step scripts refuse
+# what they should (tests/steps_test.py), and app-release builds and checks the fixture app end to end.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: actionlint
+        env:
+          VERSION: 1.7.12
+          SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          tarball="actionlint_${VERSION}_linux_amd64.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$tarball" "https://github.com/rhysd/actionlint/releases/download/v${VERSION}/${tarball}"
+          echo "${SHA256}  $RUNNER_TEMP/$tarball" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -color
+      # tests/requirements.txt hashes PyYAML's Python 3.12 wheels: another Python would fetch the source archive.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: python
+        with:
+          python-version: "3.12"
+      - name: The step tests
+        env:
+          PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          "$PYTHON" -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --only-binary :all: --require-hashes -r tests/requirements.txt
+          "$RUNNER_TEMP/venv/bin/python" -m unittest tests/steps_test.py -v
+
+  self-test:
+    uses: ./.github/workflows/app-release.yml
+    with:
+      slug: hello
+      context: tests/fixtures/hello
+      test-command: ./test.sh
+
+  test:
+    needs: [lint, self-test]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every job passed
+        env:
+          LINT: ${{ needs.lint.result }}
+          SELF_TEST: ${{ needs.self-test.result }}
+          DIGEST: ${{ needs.self-test.outputs.digest }}
+          VERSION: ${{ needs.self-test.outputs.version }}
+        run: |
+          echo "lint: $LINT; self-test: $SELF_TEST (hello $VERSION, $DIGEST)"
+          [[ "$LINT" == success && "$SELF_TEST" == success ]]
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ && "$VERSION" == 0.1.0 ]]

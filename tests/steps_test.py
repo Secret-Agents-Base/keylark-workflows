@@ -1,0 +1,213 @@
+"""Runs app-release.yml's own step scripts against fixtures, so a check that should refuse is seen refusing.
+
+Each case takes the script of one step (by its id) out of the workflow file and runs it the way the runner would,
+with the step's environment. Run: python3 -m unittest tests/steps_test.py (needs PyYAML, tests/requirements.txt).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+WORKFLOW = ROOT / ".github" / "workflows" / "app-release.yml"
+GOOD_MANIFEST = json.loads((ROOT / "tests" / "fixtures" / "hello" / "keylark" / "manifest.json").read_text())
+
+
+def step_script(step_id: str) -> str:
+    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["build"]["steps"]
+    for step in steps:
+        if step.get("id") == step_id:
+            return step["run"]
+    raise AssertionError(f"no step {step_id} in {WORKFLOW}")
+
+
+def run_bash(script: str, env: dict[str, str], cwd: Path) -> subprocess.CompletedProcess[str]:
+    full_env = {"PATH": os.environ["PATH"], "HOME": os.environ.get("HOME", "/tmp"), **env}
+    return subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", script], env=full_env, cwd=cwd, text=True, capture_output=True
+    )
+
+
+class CheckManifestTest(unittest.TestCase):
+    def check(self, manifest: object, slug: str = "hello", display: str = "embedded") -> subprocess.CompletedProcess[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "keylark-manifest.json"
+            path.write_text(manifest if isinstance(manifest, str) else json.dumps(manifest))
+            output = Path(tmp) / "output"
+            output.touch()
+            result = run_bash(
+                step_script("check-manifest"),
+                {"MANIFEST_FILE": str(path), "SLUG": slug, "DISPLAY_MODE": display, "GITHUB_OUTPUT": str(output)},
+                Path(tmp),
+            )
+            result.output_file = output.read_text()  # type: ignore[attr-defined]
+            return result
+
+    def assert_refused(self, result: subprocess.CompletedProcess[str], words: str) -> None:
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(words, result.stdout)
+
+    def test_the_fixture_passes_and_gives_its_version(self) -> None:
+        result = self.check(GOOD_MANIFEST)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("version=0.1.0", result.output_file)  # type: ignore[attr-defined]
+
+    def test_another_slug_is_refused(self) -> None:
+        self.assert_refused(self.check(GOOD_MANIFEST, slug="other"), "but the workflow was called with slug 'other'")
+
+    def test_another_display_is_refused(self) -> None:
+        self.assert_refused(self.check(GOOD_MANIFEST, display="chromeless"), "display is 'embedded'")
+
+    def test_a_permission_outside_the_prefix_is_refused(self) -> None:
+        m = {**GOOD_MANIFEST, "permissions": [{"key": "other:view", "name": "x", "description": "x"}]}
+        self.assert_refused(self.check(m), "outside the app's own prefix, hello:")
+
+    def test_a_permission_twice_is_refused(self) -> None:
+        p = GOOD_MANIFEST["permissions"][0]
+        self.assert_refused(self.check({**GOOD_MANIFEST, "permissions": [p, p]}), "declared twice")
+
+    def test_a_missing_field_is_refused(self) -> None:
+        m = {k: v for k, v in GOOD_MANIFEST.items() if k != "owner"}
+        self.assert_refused(self.check(m), "it has no owner.")
+
+    def test_v1_needs_a_licence_and_knows_no_publisher(self) -> None:
+        v1 = GOOD_MANIFEST | {"manifest_version": 1, "licence": "example.app.hello"}
+        result = self.check(v1)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_refused(self.check({k: v for k, v in v1.items() if k != "licence"}), "it has no licence.")
+        self.assert_refused(self.check(v1 | {"publisher": "customer"}), "publisher needs manifest_version 2")
+
+    def test_v2_licence_follows_publisher(self) -> None:
+        for publisher in ("customer", None):
+            with self.subTest(publisher=publisher):
+                m = GOOD_MANIFEST if publisher is None else GOOD_MANIFEST | {"publisher": publisher}
+                result = self.check(m)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assert_refused(self.check(m | {"licence": "example.app.hello"}), "a customer's own app has no licence")
+        keylark = GOOD_MANIFEST | {"publisher": "keylark", "licence": "keylark.app.hello"}
+        result = self.check(keylark)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_refused(self.check(GOOD_MANIFEST | {"publisher": "keylark"}), "Keylark's apps name the licence")
+        self.assert_refused(self.check(GOOD_MANIFEST | {"publisher": "someone"}), "publisher is 'someone'")
+
+    def test_an_unknown_field_is_refused(self) -> None:
+        self.assert_refused(self.check(GOOD_MANIFEST | {"made_by": "customer"}), "made_by is not a field of manifest_version 2")
+        v0 = GOOD_MANIFEST | {"manifest_version": 0, "licence": "example.app.hello"}
+        self.assert_refused(self.check(v0), "display is not a field of manifest_version 0")
+
+    def test_a_customers_app_may_not_take_keylarks_slug_prefix(self) -> None:
+        def named(slug: str, **over: object) -> dict:
+            return GOOD_MANIFEST | {"slug": slug, "permissions": []} | over
+        words = "is kept for Keylark's own apps"
+        self.assert_refused(self.check(named("keylark"), slug="keylark"), words)
+        self.assert_refused(self.check(named("keylark-hello"), slug="keylark-hello"), words)
+        self.assert_refused(self.check(named("keylark-hello", publisher="customer"), slug="keylark-hello"), words)
+        v1 = named("keylark-hello", manifest_version=1, licence="example.app.hello")
+        self.assert_refused(self.check(v1, slug="keylark-hello"), words)
+        # Whether a Keylark app is in the catalogue is the register's to say; a slug that only resembles it is free.
+        for ok, slug in ((named("keylark-hello", publisher="keylark", licence="keylark.app.hello"), "keylark-hello"),
+                         (named("keylarkish"), "keylarkish")):
+            with self.subTest(slug=slug):
+                result = self.check(ok, slug=slug)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_customers_app_may_not_name_a_keylark_apps_licence(self) -> None:
+        for version in (0, 1):
+            with self.subTest(version=version):
+                m = {k: v for k, v in GOOD_MANIFEST.items() if k != "display"} | {"manifest_version": version}
+                self.assert_refused(self.check(m | {"licence": "keylark.app.hello"}), "is a Keylark app's licence")
+                result = self.check(m | {"licence": "example.app.hello"})
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_an_unknown_manifest_version_is_refused(self) -> None:
+        self.assert_refused(self.check(GOOD_MANIFEST | {"manifest_version": 3}), "knows 0, 1 and 2")
+
+    def test_a_bad_version_is_refused(self) -> None:
+        self.assert_refused(self.check({**GOOD_MANIFEST, "version": "1.0"}), "not a semantic version")
+
+    def test_another_kind_is_refused(self) -> None:
+        self.assert_refused(self.check({**GOOD_MANIFEST, "kind": "kit"}), "kind is 'kit'")
+
+    def test_not_json_is_refused(self) -> None:
+        self.assert_refused(self.check("{not json"), "not readable JSON")
+
+    def test_not_an_object_is_refused(self) -> None:
+        self.assert_refused(self.check([1, 2]), "not a JSON object")
+
+
+class CheckInputsTest(unittest.TestCase):
+    def check(self, **overrides: str) -> subprocess.CompletedProcess[str]:
+        env = {
+            "SLUG": "hello",
+            "CONTEXT": "tests/fixtures/hello",
+            "DOCKERFILE": "",
+            "DISPLAY_MODE": "embedded",
+            "BUILD_ARGS": "",
+            **overrides,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output"
+            output.touch()
+            env |= {"RUNNER_TEMP": tmp, "GITHUB_OUTPUT": str(output)}
+            return run_bash(step_script("inputs"), env, ROOT)
+
+    def test_the_fixture_passes(self) -> None:
+        result = self.check(BUILD_ARGS="LICENCE_PUBLISHER=example\n\nOTHER=a=b\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_bad_inputs_are_refused(self) -> None:
+        cases = {
+            "not an app slug": {"SLUG": "Hello"},
+            "embedded or chromeless": {"DISPLAY_MODE": "full"},
+            "a folder inside the repo": {"CONTEXT": "../elsewhere"},
+            "is not a folder of the repo": {"CONTEXT": "nowhere"},
+            "a file inside the repo": {"DOCKERFILE": "/etc/passwd"},
+            "no Dockerfile at": {"DOCKERFILE": "tests/fixtures/hello/Missing"},
+            "may not set SLUG": {"BUILD_ARGS": "SLUG=other"},
+            "may not set APP_DISPLAY": {"BUILD_ARGS": "APP_DISPLAY=chromeless"},
+            "takes KEY=VALUE lines": {"BUILD_ARGS": "--network=host"},
+        }
+        for words, overrides in cases.items():
+            with self.subTest(words):
+                result = self.check(**overrides)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(words, result.stdout)
+
+
+class WorkflowShapeTest(unittest.TestCase):
+    """The rules the file's header promises."""
+
+    def test_no_run_script_holds_an_expression(self) -> None:
+        text = yaml.safe_load(WORKFLOW.read_text())
+        for job_id, job in text["jobs"].items():
+            for step in job.get("steps", []):
+                with self.subTest(job=job_id, step=step.get("name")):
+                    self.assertNotIn("${{", step.get("run", ""))
+
+    def test_no_job_may_ask_for_a_token(self) -> None:
+        # This version signs in to nothing: no job gets id-token, and no job may write.
+        text = yaml.safe_load(WORKFLOW.read_text())
+        self.assertEqual(text["permissions"], {"contents": "read"})
+        for job_id, job in text["jobs"].items():
+            with self.subTest(job=job_id):
+                self.assertEqual(job.get("permissions"), {"contents": "read"})
+
+    def test_every_action_is_pinned_to_a_commit(self) -> None:
+        for path in (ROOT / ".github" / "workflows").glob("*.yml"):
+            for line in path.read_text().splitlines():
+                m = re.search(r"uses:\s*(\S+)", line)
+                if m and not m.group(1).startswith("./"):
+                    with self.subTest(file=path.name, uses=m.group(1)):
+                        self.assertRegex(m.group(1), r"@[0-9a-f]{40}$")
+
+
+if __name__ == "__main__":
+    unittest.main()
