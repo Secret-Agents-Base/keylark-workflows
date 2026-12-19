@@ -64,6 +64,9 @@ rolling the app out arrive in a later `v1` release, and your file stays the same
 - A change that would break a caller's file goes only to `@v2`. `@v1` keeps working through an overlap window, and
   the release notes say until when.
 - [CHANGELOG.md](CHANGELOG.md) has the notes for every release.
+- Only this repo's release workflow makes a tag: when CI has passed on main and CHANGELOG.md's top heading is a new
+  `v<major>.<minor>.<patch>`, it makes that tag and a GitHub Release, then moves the major tag to it, with a release
+  App's token. No person or agent can make, move or delete a `v` tag here by hand.
 
 ## Security
 

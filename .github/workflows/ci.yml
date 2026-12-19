@@ -1,6 +1,7 @@
 # This repo's own check. It uses no secret, signs in to nothing and pushes nothing. The merge check requires the
 # `test` job, which passes only when every other job here passed: the workflows lint clean, their step scripts refuse
-# what they should (tests/steps_test.py), and app-release builds and checks the fixture app end to end.
+# what they should (tests/steps_test.py, tests/release_test.py), and app-release builds and checks the fixture app
+# end to end.
 name: ci
 
 on:
@@ -40,7 +41,7 @@ jobs:
         run: |
           "$PYTHON" -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --quiet --only-binary :all: --require-hashes -r tests/requirements.txt
-          "$RUNNER_TEMP/venv/bin/python" -m unittest tests/steps_test.py -v
+          "$RUNNER_TEMP/venv/bin/python" -m unittest tests/steps_test.py tests/release_test.py -v
 
   self-test:
     uses: ./.github/workflows/app-release.yml
