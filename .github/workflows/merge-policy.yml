@@ -36,7 +36,7 @@ permissions:
 
 jobs:
   policy:
-    uses: Secret-Agents-Base/ent-commons/.github/workflows/merge-policy.yml@ed1f8c4ca0b3bcbf52d8337e677cd4ef0f6c39a2 # ent-commons #764, after #763 (a repo the judge's lists don't name holds every PR for the owner)
+    uses: Secret-Agents-Base/ent-commons/.github/workflows/merge-policy.yml@e1420c412280298771ad0fd917f9b4dfa9bb1e15 # ent-commons #765 (keylark-workflows joins the judge's repo list)
     with:
       # Rule 2: ci.yml's job `test`, which passes only when every other job there passed.
       required-checks: test
