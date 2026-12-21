@@ -38,11 +38,13 @@ def main(registry: str) -> None:
         (t / "bin" / "aws").write_text("#!/bin/bash\necho no-password-needed\n")
         (t / "bin" / "aws").chmod(0o755)
         (t / "args").touch()
-        (t / "registries.conf").write_text(f'[[registry]]\nlocation = "{registry}"\ninsecure = true\n')
+        # Plain HTTP for this one registry. skopeo reads the file from its home folder, on every version.
+        settings = t / "home" / ".config" / "containers" / "registries.conf"
+        settings.parent.mkdir(parents=True)
+        settings.write_text(f'[[registry]]\nlocation = "{registry}"\ninsecure = true\n')
         env = {
             "PATH": f"{t / 'bin'}:{os.environ['PATH']}", "RUNNER_TEMP": tmp, "GITHUB_OUTPUT": str(t / "output"),
             "GITHUB_SHA": "0" * 40, "GITHUB_RUN_ID": os.environ.get("GITHUB_RUN_ID", "1"), "GITHUB_RUN_ATTEMPT": "1",
-            "CONTAINERS_REGISTRIES_CONF": str(t / "registries.conf"),
             "SLUG": "hello", "VERSION": VERSION, "REGISTRY": registry, "AWS_REGION": "eu-central-1",
         }
 
@@ -58,7 +60,7 @@ def main(registry: str) -> None:
                      ARGS_FILE=str(t / "args"), SOURCE_URL="https://example.com/hello")
         handed = {"LAYOUT": built["layout"], "DIGEST": built["digest"]}
         step("image", "publish", **handed)
-        tag = step("push", "publish", **handed)["tag"]
+        tag = step("push", "publish", **handed, HOME=str(t / "home"))["tag"]
 
     index_bytes = get("manifests", tag)
     assert "sha256:" + hashlib.sha256(index_bytes).hexdigest() == built["digest"], "the tag names another image"
