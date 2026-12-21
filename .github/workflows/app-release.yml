@@ -381,9 +381,9 @@ jobs:
           VERSION: ${{ steps.check-manifest.outputs.version }}
           DISPLAY_MODE: ${{ inputs.display }}
         run: |
-          if [[ "$PUBLISH" == true ]]; then next="to ${CELL}, in this run's Publish job"
-          elif [[ -n "$CELL" ]]; then next="no: only a push to main, or a run started by hand on main, publishes"
-          else next="no: the caller names no cell"; fi
+          if [[ "$PUBLISH" == true ]]; then next="to ${CELL}'s registry, by this run's Publish job, which says so when it is done"
+          elif [[ -n "$CELL" ]]; then next="nothing: only a push to main, or a run started by hand on main, goes to the registry"
+          else next="nothing: the caller names no cell"; fi
           {
             echo "### ${SLUG} ${VERSION}"
             echo
@@ -392,7 +392,7 @@ jobs:
             echo "| Image digest | \`${DIGEST}\` |"
             echo "| Display | ${DISPLAY_MODE} |"
             echo "| Commit | \`${GITHUB_SHA}\` |"
-            echo "| Published | ${next} |"
+            echo "| Next | ${next} |"
             echo
             echo "The SBOM, the build provenance and the app's manifest are in the run's artifact \`app-release-${SLUG}\`."
           } >> "$GITHUB_STEP_SUMMARY"
@@ -400,7 +400,8 @@ jobs:
   publish:
     name: Publish
     needs: build
-    if: needs.build.outputs.publish == 'true'
+    # Says for itself when to run: an app that names no tests skips `test`, and GitHub would skip this job with it.
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.build.outputs.publish == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # The only job here that may ask GitHub for a token, and it may do nothing else. Never add a step that runs the

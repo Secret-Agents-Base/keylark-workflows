@@ -442,6 +442,52 @@ class ReadImageTest(unittest.TestCase):
                 self.assertIn("has no /keylark/manifest.json", result.stdout)
 
 
+class WhichJobsRunTest(unittest.TestCase):
+    """The jobs' own conditions, worked out as GitHub does: a job whose condition names no status function runs only when
+    every job before it, all the way back, succeeded. A skipped one counts as not succeeded."""
+
+    def results(self, tests: str, wants: str = "true") -> dict[str, str]:
+        """tests: 'success', 'failure', or 'none' when the caller names no tests. wants: the build's `publish` output."""
+        jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+        done: dict[str, str] = {}
+        before: dict[str, set[str]] = {}
+        for job_id in ("test", "build", "publish"):
+            needs = jobs[job_id].get("needs", [])
+            needs = [needs] if isinstance(needs, str) else needs
+            before[job_id] = set(needs).union(*(before[n] for n in needs))
+            condition = str(jobs[job_id].get("if", "success()")).strip().removeprefix("${{").removesuffix("}}").strip()
+            succeeded = all(done[n] == "success" for n in before[job_id])
+            values = {"inputs.test-command": "" if tests == "none" else "x", "needs.build.outputs.publish": wants,
+                      **{f"needs.{n}.result": done[n] for n in needs}}
+            text = condition
+            for name, value in values.items():
+                text = text.replace(name, repr(value))
+            text = re.sub(r"!(?!=)", " not ", text.replace("&&", " and ").replace("||", " or "))
+            named = re.search(r"\b(success|always|cancelled|failure)\(\)", condition)
+            says = eval(text, {"__builtins__": {}}, {"success": lambda: succeeded, "always": lambda: True,  # noqa: S307
+                                                     "cancelled": lambda: False, "failure": lambda: "failure" in done.values()})
+            runs = bool(says) and (bool(named) or succeeded)
+            done[job_id] = "skipped" if not runs else tests if job_id == "test" else "success"
+        return done
+
+    def test_an_app_is_published_when_its_tests_passed_or_it_names_none(self) -> None:
+        self.assertEqual(self.results("success"), {"test": "success", "build": "success", "publish": "success"})
+        self.assertEqual(self.results("none"), {"test": "skipped", "build": "success", "publish": "success"})
+
+    def test_nothing_is_published_when_the_tests_failed_or_nothing_is_to_be(self) -> None:
+        self.assertEqual(self.results("failure"), {"test": "failure", "build": "skipped", "publish": "skipped"})
+        self.assertEqual(self.results("none", wants="false")["publish"], "skipped")
+
+    def test_only_the_job_that_pushed_says_published(self) -> None:
+        for job_id, job in yaml.safe_load(WORKFLOW.read_text())["jobs"].items():
+            for step in job["steps"]:
+                if "GITHUB_STEP_SUMMARY" in step.get("run", "") and job_id != "publish":
+                    self.assertNotRegex(step["run"], r"Published|is in .*registry")
+        steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["publish"]["steps"]
+        self.assertIn("GITHUB_STEP_SUMMARY", steps[-1]["run"])
+        self.assertNotIn("if", steps[-1])  # so it is written only after every step before it, the push included
+
+
 class WorkflowShapeTest(unittest.TestCase):
     """The rules the file's header promises."""
 
@@ -464,7 +510,7 @@ class WorkflowShapeTest(unittest.TestCase):
         # two actions below and our own scripts. It never sees the caller's commands.
         job = yaml.safe_load(WORKFLOW.read_text())["jobs"]["publish"]
         self.assertEqual(job["needs"], "build")
-        self.assertEqual(job["if"], "needs.build.outputs.publish == 'true'")
+        self.assertIn("needs.build.outputs.publish == 'true'", job["if"])
         self.assertFalse(job.keys() & {"container", "services", "uses", "secrets"})
         actions = [step["uses"].split("@")[0] for step in job["steps"] if "uses" in step]
         self.assertEqual(actions, ["actions/download-artifact", "aws-actions/configure-aws-credentials"])
