@@ -1,7 +1,7 @@
-# This repo's own check. It uses no secret, signs in to nothing and pushes nothing. The merge check requires the
-# `test` job, which passes only when every other job here passed: the workflows lint clean, their step scripts refuse
-# what they should (tests/steps_test.py, tests/release_test.py), and app-release builds and checks the fixture app
-# end to end.
+# This repo's own check. It uses no secret and signs in to nothing. The merge check requires the `test` job, which passes
+# only when every other job here passed: the workflows lint clean, their step scripts refuse what they should
+# (tests/steps_test.py, tests/release_test.py), app-release builds and checks the fixture app end to end, and its push
+# puts a real image, with its SBOM and provenance, in a registry that lives only for that job (tests/push_test.py).
 name: ci
 
 on:
@@ -44,14 +44,43 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" -m unittest tests/steps_test.py tests/release_test.py -v
 
   self-test:
+    # What a caller's file grants (README.md). GitHub starts no run without it, though this call names no cell and so
+    # skips the one job that asks for it. No AWS role trusts this repository.
+    permissions:
+      contents: read
+      id-token: write
     uses: ./.github/workflows/app-release.yml
     with:
       slug: hello
       context: tests/fixtures/hello
       test-command: ./test.sh
 
+  push:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      registry:
+        image: registry:2.8.3@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
+        ports: ["5000:5000"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # tests/requirements.txt hashes PyYAML's Python 3.12 wheels: another Python would fetch the source archive.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: python
+        with:
+          python-version: "3.12"
+      - name: Push a real image with app-release's own steps
+        env:
+          PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          "$PYTHON" -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --only-binary :all: --require-hashes -r tests/requirements.txt
+          "$RUNNER_TEMP/venv/bin/python" tests/push_test.py localhost:5000
+
   test:
-    needs: [lint, self-test]
+    needs: [lint, self-test, push]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -60,9 +89,10 @@ jobs:
         env:
           LINT: ${{ needs.lint.result }}
           SELF_TEST: ${{ needs.self-test.result }}
+          PUSH: ${{ needs.push.result }}
           DIGEST: ${{ needs.self-test.outputs.digest }}
           VERSION: ${{ needs.self-test.outputs.version }}
         run: |
-          echo "lint: $LINT; self-test: $SELF_TEST (hello $VERSION, $DIGEST)"
-          [[ "$LINT" == success && "$SELF_TEST" == success ]]
+          echo "lint: $LINT; self-test: $SELF_TEST (hello $VERSION, $DIGEST); push: $PUSH"
+          [[ "$LINT" == success && "$SELF_TEST" == success && "$PUSH" == success ]]
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ && "$VERSION" == 0.1.0 ]]

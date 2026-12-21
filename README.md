@@ -24,26 +24,36 @@ jobs:
     uses: Secret-Agents-Base/keylark-workflows/.github/workflows/app-release.yml@v1
     with:
       slug: hello                # your app's slug, as /keylark/manifest.json says
-      test-command: npm ci && npm test   # installs what your tests need, then runs them; leave out to run none
+      test-command: |            # your tests; leave out to run none
+        npm ci
+        npm test
+      cell: example-dev          # these three come from Keylark; leave all three out to build and check only
+      aws-account: "123456789012"   # keep the quotes
+      aws-region: eu-central-1
 ```
 
-Today `app-release` builds and checks your app. It does not publish it yet: signing in to your cell's registry and
-rolling the app out arrive in a later `v1` release.
+A pull request builds and checks your app. A merge to `main` also puts the image in your cell's registry. Rolling the
+app out arrives in a later `v1` release; until then, Keylark puts the new version on your cell.
 
-Keep both `permissions` lines. GitHub lets our workflow use only what your file grants, so publishing can't work
-without `id-token: write`. Today no job uses it, and the jobs that run your tests and your Dockerfile never get it.
+Keep both `permissions` lines. GitHub lets our workflow use only what your file grants, and doesn't start the run
+without `id-token: write`. Only the job that pushes the image gets it. The jobs that run your tests and your Dockerfile
+never do, and the job that pushes runs none of your code. There is no key to store.
 
 ### What it does
 
 1. Runs your tests (`test-command`, in `context`), in a job that holds no token. The job starts from a fresh checkout,
-   and any line that fails stops the release.
+   and any line that fails stops the release. Give each command a line of its own: in `a && b`, bash goes on to the next
+   line when `a` fails.
 2. Builds your image for `linux/amd64`, with `SLUG` and `APP_DISPLAY` as build arguments.
 3. Reads `/keylark/manifest.json` from the built image and checks it: the slug and display match what you called it
    with, the fields your manifest version needs are there, and every permission starts with `<slug>:`. The platform
    checks the whole manifest again when it installs your app.
 4. Attaches an SBOM (SPDX) and build provenance (SLSA) to the image, and keeps them, with the manifest, in the run's
    artifact `app-release-<slug>`.
-5. Writes the image digest and the app's version into the run summary.
+5. On `main`, for a push or a run you start by hand: signs in to your cell's AWS account with the run's own
+   short-lived token, and pushes that same image to your app's registry, `proto-app-<slug>`. It then reads the image
+   back and compares the digest.
+6. Writes the image digest, the app's version and the registry tag into the run summary.
 
 ### Inputs
 
@@ -55,6 +65,9 @@ without `id-token: write`. Today no job uses it, and the jobs that run your test
 | `display` | `embedded` | `embedded` or `chromeless`. Your manifest must say the same. |
 | `build-args` | none | More build arguments, one `KEY=VALUE` per line. |
 | `test-command` | none | Your tests, run with bash in `context`. |
+| `cell` | none | The cell to publish to, as Keylark named it. Give it with the next two, or leave all three out. |
+| `aws-account` | none | The cell's AWS account number, in quotes. |
+| `aws-region` | none | The cell's AWS region. |
 
 ### Outputs
 
@@ -62,6 +75,7 @@ without `id-token: write`. Today no job uses it, and the jobs that run your test
 |--|--|
 | `digest` | The image digest, `sha256:<64 hex>`. |
 | `version` | The app's version, from its manifest. |
+| `tag` | The image's tag in the registry, `<version>-<run id>-<attempt>`. Empty when nothing was published. |
 
 ## Versions
 

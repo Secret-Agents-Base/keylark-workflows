@@ -1,8 +1,15 @@
 # Keylark app release: builds a customer app's image, runs the app's tests, checks its /keylark/manifest.json and
-# records what went into the image (an SBOM and build provenance, attached to the image). A customer's repo calls it
-# from one small file (README.md). This version builds and checks only: it signs in to nothing and pushes nothing.
-# Publishing to the customer's cell arrives in a later v1 release. The caller's file already grants what it needs
-# (id-token: write, README.md): a called workflow can lower the caller's permissions, never raise them.
+# records what went into the image (an SBOM and build provenance, attached to the image). When the caller names its cell,
+# a run on main then puts the image in the cell's registry. A customer's repo calls it from one small file (README.md).
+# Rolling the app out arrives in a later v1 release.
+#   test      the caller's tests, with no token.
+#   build     the caller's Dockerfile, with no token. It checks the image and hands it on as the run's artifact.
+#   publish   the one job that may sign in (id-token: write), with GitHub's short-lived token and no stored key. It runs
+#             none of the caller's code: no checkout, no build, no container. It pushes exactly the build job's image.
+# The cell's publish role is what limits a push: it trusts one repository, by its numeric id, on main, through this file at
+# a v1 tag, and only for the apps Keylark listed. The checks here give a clear message sooner; they are not the protection.
+# The caller's file grants id-token: write (README.md): a called workflow can lower the caller's permissions, never raise
+# them, and GitHub refuses to start a run whose caller grants less than a job here asks for.
 #
 # Every input reaches a `run:` step through `env:`, never through a `${{ }}` inside the script.
 name: app-release
@@ -34,6 +41,18 @@ on:
         description: The app's tests, run with bash in `context` before the build, in a job that holds no token. It starts from a fresh checkout, so install what the tests need first. Any line that fails fails the run. Empty runs none.
         type: string
         default: ""
+      cell:
+        description: The cell to publish to, as Keylark named it (such as example-dev), with aws-account and aws-region. Empty builds and checks only.
+        type: string
+        default: ""
+      aws-account:
+        description: The cell's AWS account number, in quotes (12 digits).
+        type: string
+        default: ""
+      aws-region:
+        description: The cell's AWS region, such as eu-central-1.
+        type: string
+        default: ""
     outputs:
       digest:
         description: The built image's digest (sha256:<64 hex>), the image index that holds the app and its attestations.
@@ -41,6 +60,9 @@ on:
       version:
         description: The app's version, from its manifest.
         value: ${{ jobs.build.outputs.version }}
+      tag:
+        description: The tag the image has in the cell's registry (<version>-<run id>-<attempt>). Empty when nothing was published.
+        value: ${{ jobs.publish.outputs.tag }}
 
 permissions:
   contents: read
@@ -77,6 +99,7 @@ jobs:
     outputs:
       digest: ${{ steps.build.outputs.digest }}
       version: ${{ steps.check-manifest.outputs.version }}
+      publish: ${{ steps.inputs.outputs.publish }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -90,6 +113,9 @@ jobs:
           DOCKERFILE: ${{ inputs.dockerfile }}
           DISPLAY_MODE: ${{ inputs.display }}
           BUILD_ARGS: ${{ inputs.build-args }}
+          CELL: ${{ inputs.cell }}
+          AWS_ACCOUNT: ${{ inputs.aws-account }}
+          CELL_REGION: ${{ inputs.aws-region }}
         run: |
           fail() { echo "::error::$*"; exit 1; }
           [[ "$SLUG" =~ ^[a-z][a-z0-9-]{0,18}[a-z0-9]$ ]] || fail "slug '$SLUG' is not an app slug: 2 to 20 of a-z, 0-9 and -, starting with a letter."
@@ -109,7 +135,20 @@ jobs:
             [[ "$key" != SLUG && "$key" != APP_DISPLAY ]] || fail "build-args may not set $key: the workflow sets it from slug and display."
             printf '%s\n' "$line" >> "$args_file"
           done <<< "$BUILD_ARGS"
+          # Checked on every run, so a mistake shows on the pull request and not after the merge.
+          publish=false
+          if [[ -n "$CELL$AWS_ACCOUNT$CELL_REGION" ]]; then
+            [[ -n "$CELL" && -n "$AWS_ACCOUNT" && -n "$CELL_REGION" ]] || fail "cell, aws-account and aws-region go together: give all three, or none to build and check only."
+            [[ "$CELL" =~ ^[a-z][a-z0-9-]{0,30}[a-z0-9]$ ]] || fail "cell '$CELL' is not a cell's name: use the one Keylark gave you, such as example-dev."
+            [[ "$AWS_ACCOUNT" =~ ^[0-9]{12}$ ]] || fail "aws-account must be 12 digits, in quotes, not '$AWS_ACCOUNT'."
+            [[ "$CELL_REGION" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]$ ]] || fail "aws-region '$CELL_REGION' is not an AWS region, such as eu-central-1."
+            # The cell's role trusts main only. A pull request builds and checks.
+            if [[ "$GITHUB_REF" == refs/heads/main && ( "$GITHUB_EVENT_NAME" == push || "$GITHUB_EVENT_NAME" == workflow_dispatch ) ]]; then
+              publish=true
+            fi
+          fi
           {
+            echo "publish=$publish"
             echo "dockerfile=$dockerfile"
             echo "args-file=$args_file"
           } >> "$GITHUB_OUTPUT"
@@ -158,14 +197,17 @@ jobs:
           OUT: ${{ runner.temp }}/release
         run: |
           mkdir -p "$OUT"
-          python3 - <<'PY'
-          import gzip, io, json, os, sys, tarfile
+          python3 -I - <<'PY'  # -I: never a module from the checkout
+          import json, os, sys, tarfile
 
           layout, out, digest = os.environ["LAYOUT"], os.environ["OUT"], os.environ["DIGEST"]
 
-          def blob(d):
+          def path_of(d):
               algo, hexd = d.split(":", 1)
-              with open(os.path.join(layout, "blobs", algo, hexd), "rb") as f:
+              return os.path.join(layout, "blobs", algo, hexd)
+
+          def blob(d):
+              with open(path_of(d), "rb") as f:
                   return f.read()
 
           def fail(msg):
@@ -183,15 +225,19 @@ jobs:
           # The manifest file, from the topmost layer that has it (a whiteout above it means it was deleted).
           found = None
           for layer in reversed(json.loads(blob(images[0]["digest"]))["layers"]):
-              data = blob(layer["digest"])
-              if layer["mediaType"].endswith("gzip"):
-                  data = gzip.decompress(data)
-              with tarfile.open(fileobj=io.BytesIO(data)) as tar:
-                  names = {n.removeprefix("./").lstrip("/"): n for n in tar.getnames()}
-                  if "keylark/manifest.json" in names:
-                      found = tar.extractfile(names["keylark/manifest.json"]).read()
+              try:  # from the file, so a layer of several GB is never held in memory
+                  tar = tarfile.open(path_of(layer["digest"]), "r:*")
+              except tarfile.ReadError:
+                  fail(f"{layer['digest']} is not a tar or gzip layer, so /keylark/manifest.json can't be looked for in "
+                       "it: copy the manifest in a step after it.")
+              with tar:
+                  files = {m.name.removeprefix("./").lstrip("/"): m for m in tar}
+                  if "keylark/manifest.json" in files:
+                      if not files["keylark/manifest.json"].isreg():
+                          fail("/keylark/manifest.json is a link or a folder in the image: copy the file itself there.")
+                      found = tar.extractfile(files["keylark/manifest.json"]).read()
                       break
-                  if names.keys() & {"keylark/.wh.manifest.json", "keylark/.wh..wh..opq", ".wh.keylark"}:
+                  if files.keys() & {"keylark/.wh.manifest.json", "keylark/.wh..wh..opq", ".wh.keylark"}:
                       break
           if found is None:
               fail("the image has no /keylark/manifest.json: copy it there in the Dockerfile.")
@@ -225,7 +271,7 @@ jobs:
         # The platform's app register checks the whole manifest when the app is installed. This catches the common
         # mistakes here, before anything is published.
         run: |
-          python3 - <<'PY'
+          python3 -I - <<'PY'  # -I: never a module from the checkout
           import json, os, re, sys
 
           errors = []
@@ -246,8 +292,9 @@ jobs:
                   errors.append(f"it has no {key}.")
           # v2 says who publishes the app: a customer's own app has no licence entry; Keylark's apps keep theirs.
           mv = m.get("manifest_version")
-          if mv not in (0, 1, 2, None):
+          if "manifest_version" in m and (type(mv) is not int or mv not in (0, 1, 2)):
               errors.append(f"manifest_version is {mv!r}; this workflow knows 0, 1 and 2.")
+              mv = None
           if mv in (0, 1):
               if "licence" not in m:
                   errors.append("it has no licence.")
@@ -291,8 +338,9 @@ jobs:
           seen = set()
           for p in perms:
               key = p.get("key", "") if isinstance(p, dict) else ""
-              if not key.startswith(f"{slug}:"):
+              if not isinstance(key, str) or not key.startswith(f"{slug}:"):
                   errors.append(f"permission {key!r} is outside the app's own prefix, {slug}:.")
+                  continue
               if key in seen:
                   errors.append(f"permission {key!r} is declared twice.")
               seen.add(key)
@@ -313,13 +361,29 @@ jobs:
           path: ${{ steps.read-image.outputs.dir }}
           if-no-files-found: error
 
+      # The publish job pushes these files as they are, so nothing is built twice. Layers are compressed already.
+      - name: Hand the image to the publish job
+        if: steps.inputs.outputs.publish == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: app-release-image-${{ inputs.slug }}
+          path: ${{ steps.build.outputs.layout }}
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
       - name: Write the run summary
         env:
+          CELL: ${{ inputs.cell }}
+          PUBLISH: ${{ steps.inputs.outputs.publish }}
           SLUG: ${{ inputs.slug }}
           DIGEST: ${{ steps.build.outputs.digest }}
           VERSION: ${{ steps.check-manifest.outputs.version }}
           DISPLAY_MODE: ${{ inputs.display }}
         run: |
+          if [[ "$PUBLISH" == true ]]; then next="to ${CELL}'s registry, by this run's Publish job, which says so when it is done"
+          elif [[ -n "$CELL" ]]; then next="nothing: only a push to main, or a run started by hand on main, goes to the registry"
+          else next="nothing: the caller names no cell"; fi
           {
             echo "### ${SLUG} ${VERSION}"
             echo
@@ -328,7 +392,105 @@ jobs:
             echo "| Image digest | \`${DIGEST}\` |"
             echo "| Display | ${DISPLAY_MODE} |"
             echo "| Commit | \`${GITHUB_SHA}\` |"
-            echo "| Published | no: this version of app-release builds and checks only |"
+            echo "| Next | ${next} |"
             echo
             echo "The SBOM, the build provenance and the app's manifest are in the run's artifact \`app-release-${SLUG}\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: Publish
+    needs: build
+    # Says for itself when to run: an app that names no tests skips `test`, and GitHub would skip this job with it.
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.build.outputs.publish == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # The only job here that may ask GitHub for a token, and it may do nothing else. Never add a step that runs the
+    # caller's code, or an action that isn't needed for the push: any step here could ask for the token.
+    permissions:
+      id-token: write
+    outputs:
+      tag: ${{ steps.push.outputs.tag }}
+    steps:
+      - name: Take the built image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: app-release-image-${{ inputs.slug }}
+          path: ${{ runner.temp }}/image
+
+      - name: Check it is the image the build job made
+        id: image
+        env:
+          LAYOUT: ${{ runner.temp }}/image
+          DIGEST: ${{ needs.build.outputs.digest }}
+        # skopeo compares every part of the image with its digest as it copies. This checks where it starts.
+        run: |
+          fail() { echo "::error::$* Start the run again."; exit 1; }
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "'$DIGEST' is not the image the build job made."
+          held="$(jq -r '[.manifests[].digest] | join(" ")' "$LAYOUT/index.json")"
+          [[ "$held" == "$DIGEST" ]] || fail "the artifact holds '$held', not the image the build job made ($DIGEST)."
+          read -r sum _ < <(sha256sum "$LAYOUT/blobs/sha256/${DIGEST#sha256:}")
+          [[ "sha256:$sum" == "$DIGEST" ]] || fail "the artifact's index is not the image the build job made ($DIGEST)."
+
+      - name: Sign in to the cell's AWS account
+        id: aws
+        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: arn:aws:iam::${{ inputs.aws-account }}:role/proto-GitHubPublish-${{ inputs.cell }}-${{ github.repository_id }}
+          role-session-name: app-release-${{ github.run_id }}
+          aws-region: ${{ inputs.aws-region }}
+
+      - name: Say what a refused sign-in means
+        if: failure() && steps.aws.outcome == 'failure'
+        env:
+          CELL: ${{ inputs.cell }}
+        run: |
+          echo "::error::${CELL} did not accept this repository's sign-in. Check cell, aws-account and aws-region, and that your file calls app-release at @v1 or an exact v1 tag. If they are right, ask Keylark whether this repository (id ${GITHUB_REPOSITORY_ID}) may publish to ${CELL}."
+
+      - name: Push the image
+        id: push
+        env:
+          LAYOUT: ${{ runner.temp }}/image
+          DIGEST: ${{ needs.build.outputs.digest }}
+          VERSION: ${{ needs.build.outputs.version }}
+          SLUG: ${{ inputs.slug }}
+          AWS_REGION: ${{ inputs.aws-region }}
+          REGISTRY: ${{ inputs.aws-account }}.dkr.ecr.${{ inputs.aws-region }}.amazonaws.com
+        run: |
+          set -o pipefail
+          fail() { echo "::error::$*"; exit 1; }
+          # Tags in the cell's registry never move, so each attempt has its own. The cell runs an image by its digest.
+          tag="${VERSION}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          [[ ${#tag} -le 128 ]] || fail "version '$VERSION' is too long: the tag made from it may have 128 characters."
+          target="docker://${REGISTRY}/proto-app-${SLUG}:${tag}"
+          auth="$RUNNER_TEMP/registry-auth.json"
+          trap 'rm -f "$auth"' EXIT
+          aws ecr get-login-password --region "$AWS_REGION" \
+            | skopeo login --authfile "$auth" --username AWS --password-stdin "$REGISTRY" \
+            || fail "the cell's registry refused the sign-in."
+          # --all sends the SBOM and the provenance too; --preserve-digests stops rather than change the image.
+          skopeo copy --authfile "$auth" --all --preserve-digests --retry-times 3 "oci:$LAYOUT" "$target" \
+            || fail "the push to proto-app-${SLUG} failed (skopeo's message is above). A new app needs its registry from Keylark first."
+          pushed="$(skopeo inspect --authfile "$auth" --retry-times 3 --raw "$target" | sha256sum)" \
+            || fail "the image was pushed, but could not be read back."
+          pushed="sha256:${pushed%% *}"
+          [[ "$pushed" == "$DIGEST" ]] || fail "the registry holds ${pushed} under ${tag}, not ${DIGEST}."
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "pushed ${DIGEST} as ${tag}"
+
+      - name: Write the run summary
+        env:
+          SLUG: ${{ inputs.slug }}
+          CELL: ${{ inputs.cell }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+          TAG: ${{ steps.push.outputs.tag }}
+        run: |
+          {
+            echo "### ${SLUG} is in ${CELL}'s registry"
+            echo
+            echo "| | |"
+            echo "|--|--|"
+            echo "| Tag | \`${TAG}\` |"
+            echo "| Image digest | \`${DIGEST}\` |"
+            echo
+            echo "The app is not rolled out yet: this version of app-release stops here, and Keylark puts the digest on the cell."
           } >> "$GITHUB_STEP_SUMMARY"
