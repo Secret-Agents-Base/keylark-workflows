@@ -7,8 +7,8 @@
 # When ci.yml has passed on a push to main, this reads the top release heading of CHANGELOG.md. A heading
 # `## v<major>.<minor>.<patch>` that has no tag yet is released: the workflow makes the exact tag and a GitHub Release
 # from that section, on the commit ci.yml passed on, then moves the major tag (v1) to the same commit. `## Unreleased`
-# releases nothing. It refuses a commit that is no longer main's head, a version not above every release of its major,
-# and an exact tag that exists on another commit.
+# releases nothing, and neither does a version already made on an earlier commit of main. It refuses a commit that isn't
+# main's head, a version below the newest one, and an exact tag on a commit that isn't in main.
 #
 # workflow_run runs main's copy of this file, so a pull request can't change what releases. Every value reaches a
 # script through env, never a ${{ }} inside it.
@@ -38,19 +38,21 @@ jobs:
     permissions:
       contents: read
     steps:
+      # Before any file of the commit is here. main's head is read by its full name.
+      - name: The commit is main's head
+        env:
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          head="$(git ls-remote "$REPO_URL" refs/heads/main | awk '$2 == "refs/heads/main" { print $1 }')"
+          [[ "$head" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::main's head can't be read."; exit 1; }
+          [[ "$head" == "$SHA" ]] || { echo "::error::ci passed on $SHA, but main is at $head: the next run releases."; exit 1; }
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
           fetch-depth: 0
           persist-credentials: false
-
-      - name: The commit is main's head
-        env:
-          SHA: ${{ github.event.workflow_run.head_sha }}
-        run: |
-          git fetch --quiet origin main
-          head="$(git rev-parse origin/main)"
-          [[ "$head" == "$SHA" ]] || { echo "::error::ci passed on $SHA, but main is now at $head: the next run releases."; exit 1; }
 
       - name: The version to release
         id: version
@@ -93,30 +95,33 @@ jobs:
           remote = {}
           for line in tags.splitlines():
               sha, ref = line.split("\t")
+              if not ref.startswith("refs/tags/"):
+                  continue
               name = ref.removeprefix("refs/tags/")
               if name.endswith("^{}"):
                   remote[name[:-3]] = sha  # an annotated tag's commit
               else:
                   remote.setdefault(name, sha)
-          if version in remote and remote[version] != os.environ["SHA"]:
+          # The commit the version is on, or will be: this one, unless an earlier run made it before a later merge.
+          commit = remote.get(version, os.environ["SHA"])
+          if subprocess.run(["git", "merge-base", "--is-ancestor", commit, os.environ["SHA"]]).returncode != 0:
               fail(f"{version} is already a tag, on {remote[version][:12]}: an exact tag never moves. Raise the version.")
 
           def key(v):
               return tuple(int(x) for x in v[1:].split("."))
-          same_major = [t for t in remote if re.fullmatch(rf"{major}\.\d+\.\d+", t)]
-          higher = [t for t in same_major if key(t) > key(version)]
+          higher = [t for t in remote if re.fullmatch(r"v\d+\.\d+\.\d+", t) and key(t) > key(version)]
           if higher:
-              fail(f"{version} is not above {max(higher, key=key)}, already released: {major} only moves forward.")
-          if version in remote and remote.get(major) == os.environ["SHA"]:
-              print(f"{version} and {major} are already on this commit: nothing to release.")
+              fail(f"{version} is not above {max(higher, key=key)}, already released: main holds the newest major only.")
+          if version in remote and remote.get(major) == commit:
+              print(f"{version} is released and {major} is on it: nothing to release.")
               out(release="false")
               sys.exit(0)
-          # The version on this commit and the major tag elsewhere: a run stopped halfway, and this one finishes it.
+          # The version is made and the major tag is elsewhere: a run stopped halfway, and this one finishes it.
 
           with open(os.path.join(os.environ["RUNNER_TEMP"], "notes.md"), "w", encoding="utf-8") as f:
               f.write(notes + "\n")
           print(f"Releasing {version}, and moving {major} to it.")
-          out(release="true", version=version, major=major)
+          out(release="true", version=version, major=major, commit=commit)
           PY
 
       - name: The release App's token
@@ -135,22 +140,22 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           REPO: ${{ github.repository }}
-          SHA: ${{ github.event.workflow_run.head_sha }}
+          COMMIT: ${{ steps.version.outputs.commit }}
           VERSION: ${{ steps.version.outputs.version }}
           MAJOR: ${{ steps.version.outputs.major }}
         run: |
           # The release makes the exact tag on the commit ci.yml passed on.
           if ! gh release view "$VERSION" --repo "$REPO" >/dev/null 2>&1; then
-            gh release create "$VERSION" --repo "$REPO" --target "$SHA" --title "$VERSION" \
+            gh release create "$VERSION" --repo "$REPO" --target "$COMMIT" --title "$VERSION" \
               --notes-file "$RUNNER_TEMP/notes.md"
           fi
           if gh api "repos/$REPO/git/ref/tags/$MAJOR" --silent 2>/dev/null; then
-            gh api -X PATCH "repos/$REPO/git/refs/tags/$MAJOR" -f sha="$SHA" -F force=true --silent
+            gh api -X PATCH "repos/$REPO/git/refs/tags/$MAJOR" -f sha="$COMMIT" -F force=true --silent
           else
-            gh api -X POST "repos/$REPO/git/refs" -f ref="refs/tags/$MAJOR" -f sha="$SHA" --silent
+            gh api -X POST "repos/$REPO/git/refs" -f ref="refs/tags/$MAJOR" -f sha="$COMMIT" --silent
           fi
           {
             echo "### Released $VERSION"
             echo
-            echo "\`$VERSION\` and \`$MAJOR\` now point at \`$SHA\`."
+            echo "\`$VERSION\` and \`$MAJOR\` now point at \`$COMMIT\`."
           } >> "$GITHUB_STEP_SUMMARY"

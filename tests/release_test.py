@@ -41,7 +41,8 @@ class VersionStepTest(unittest.TestCase):
 
     def run_step(self, changelog: str, tags: dict[str, str] | None = None,
                  planted: dict[str, str] | None = None) -> tuple[subprocess.CompletedProcess, dict]:
-        """tags: tag name -> 'head' (this commit) or 'old' (an earlier commit). planted: more files in the checkout."""
+        """tags: tag name -> 'head' (this commit), 'old' (an earlier commit of main) or 'side' (a commit that isn't in
+        main). planted: more files in the checkout."""
         tmp = Path(tempfile.mkdtemp())
         origin, work = tmp / "origin.git", tmp / "work"
         git(tmp, "init", "-q", "--bare", "-b", "main", str(origin))
@@ -53,8 +54,10 @@ class VersionStepTest(unittest.TestCase):
         (work / "CHANGELOG.md").write_text(changelog)
         git(work, "commit", "-q", "-am", "head")
         head = git(work, "rev-parse", "HEAD")
+        side = git(work, "commit-tree", "-p", old, "-m", "side", f"{old}^{{tree}}")
+        self.commits = {"head": head, "old": old, "side": side}
         for name, at in (tags or {}).items():
-            git(work, "tag", name, head if at == "head" else old)
+            git(work, "tag", name, self.commits[at])
         git(work, "push", "-q", "origin", "main", "--tags")
         for name, text in (planted or {}).items():
             (work / name).write_text(text)
@@ -81,13 +84,20 @@ class VersionStepTest(unittest.TestCase):
         changelog = "# Release notes\n\n## v1.1.0\n\n- the new thing\n\n## v1.0.0\n\n- the first\n"
         result, out = self.run_step(changelog, {"v1.0.0": "old", "v1": "old"})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(out, {"release": "true", "version": "v1.1.0", "major": "v1"})
+        self.assertEqual(out, {"release": "true", "version": "v1.1.0", "major": "v1", "commit": self.commits["head"]})
         self.assertEqual(result.notes, "- the new thing\n")  # type: ignore[attr-defined]
 
     def test_the_first_release_of_a_major(self):
         result, out = self.run_step("## v2.0.0\n\n- breaking\n", {"v1.4.0": "old", "v1": "old"})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(out["major"], "v2")
+
+    def test_a_merge_after_a_release_releases_nothing(self):
+        for tags in ({"v1.0.0": "old", "v1": "old"}, {"v0.9.0": "old", "v1.0.0": "old", "v1": "old"}):
+            with self.subTest(tags):
+                result, out = self.run_step("## v1.0.0\n\n- the first\n", tags)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(out, {"release": "false"})
 
     def test_a_version_already_on_this_commit_releases_nothing(self):
         result, out = self.run_step("## v1.0.0\n\n- the first\n", {"v1.0.0": "head", "v1": "head"})
@@ -99,14 +109,17 @@ class VersionStepTest(unittest.TestCase):
         planted = {f"{name}.py": "print('PLANTED')\nraise SystemExit(0)\n" for name in ("os", "re", "subprocess", "sys")}
         result, out = self.run_step("## v1.0.0\n\n- the first\n", planted=planted)
         self.assertNotIn("PLANTED", result.stdout)
-        self.assertEqual(out, {"release": "true", "version": "v1.0.0", "major": "v1"}, result.stdout + result.stderr)
+        self.assertEqual(out.get("version"), "v1.0.0", result.stdout + result.stderr)
 
     def test_a_run_that_stopped_before_the_major_tag_moved_is_finished(self):
-        for tags in ({"v1.0.0": "head"}, {"v1.0.0": "head", "v1": "old"}):
+        # On the release's own commit, or after a later merge: the major tag goes to the version's commit either way.
+        for tags, commit in (({"v1.0.0": "head"}, "head"), ({"v1.0.0": "head", "v1": "old"}, "head"),
+                             ({"v1.0.0": "old"}, "old"), ({"v1.0.0": "old", "v1": "side"}, "old")):
             with self.subTest(tags):
                 result, out = self.run_step("## v1.0.0\n\n- the first\n", tags)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual(out, {"release": "true", "version": "v1.0.0", "major": "v1"})
+                self.assertEqual(out, {"release": "true", "version": "v1.0.0", "major": "v1",
+                                       "commit": self.commits[commit]})
                 self.assertEqual(result.notes, "- the first\n")  # type: ignore[attr-defined]
 
     def test_an_older_version_never_takes_the_major_tag_back(self):
@@ -115,7 +128,8 @@ class VersionStepTest(unittest.TestCase):
 
     def test_refusals(self):
         cases = [
-            ("an exact tag never moves", "## v1.0.0\n\n- again\n", {"v1.0.0": "old"}),
+            ("an exact tag never moves", "## v1.0.0\n\n- again\n", {"v1.0.0": "side"}),
+            ("is not above v2.0.0", "## v1.0.1\n\n- a fix\n", {"v1.0.0": "old", "v1": "old", "v2.0.0": "old", "v2": "old"}),
             ("is not above v1.2.0", "## v1.1.9\n\n- older\n", {"v1.2.0": "old"}),
             ("is not above v1.1.0", "## v1.0.5\n\n- a back-port\n", {"v1.1.0": "old", "v1.0.0": "old"}),
             ("a release is v<major>.<minor>.<patch>", "## 1.0.0\n\n- no v\n", {}),
@@ -127,6 +141,46 @@ class VersionStepTest(unittest.TestCase):
             with self.subTest(words=words, changelog=changelog):
                 result, _ = self.run_step(changelog, tags)
                 self.assert_refused(result, words)
+
+
+class MainHeadStepTest(unittest.TestCase):
+    """The first step: the commit is the head of the branch main, by its full name."""
+
+    def run_step(self, at: str, *refs: str) -> subprocess.CompletedProcess:
+        """at: 'head' or 'side', the commit ci passed on. refs: more refs on origin, all on the side commit."""
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            origin, work = tmp / "origin.git", tmp / "work"
+            git(tmp, "init", "-q", "--bare", "-b", "main", str(origin))
+            git(tmp, "clone", "-q", str(origin), str(work))
+            git(work, "commit", "-q", "--allow-empty", "-m", "head")
+            head = git(work, "rev-parse", "HEAD")
+            side = git(work, "commit-tree", "-m", "side", "HEAD^{tree}")
+            git(work, "push", "-q", "origin", "main", *(f"{side}:{ref}" for ref in refs))
+            env = {"PATH": os.environ["PATH"], "HOME": name, "REPO_URL": str(origin), "SHA": {"head": head, "side": side}[at]}
+            return subprocess.run(["bash", "-e", "-o", "pipefail", "-c", load()["jobs"]["release"]["steps"][0]["run"]],
+                                  cwd=tmp, env=env, text=True, capture_output=True)
+
+    OTHERS = ("refs/tags/main", "refs/tags/origin/main", "refs/heads/origin/main", "refs/heads/refs/heads/main",
+              "refs/tags/refs/heads/main", "refs/a/refs/heads/main")
+
+    def test_mains_head_read_by_its_full_name_passes(self):
+        self.assertEqual(self.run_step("head").returncode, 0)
+        self.assertEqual(self.run_step("head", *self.OTHERS).returncode, 0)
+
+    def test_mains_head_is_read_by_its_full_name(self):
+        for refs in ((), self.OTHERS, *((ref,) for ref in self.OTHERS)):
+            with self.subTest(refs):
+                result = self.run_step("side", *refs)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("::error::", result.stdout)
+
+    def test_no_answer_is_no_head(self):
+        script = load()["jobs"]["release"]["steps"][0]["run"]
+        for sha in ("", "abc"):
+            result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", script], text=True, capture_output=True,
+                                    env={"PATH": os.environ["PATH"], "REPO_URL": "/nowhere", "SHA": sha})
+            self.assertNotEqual(result.returncode, 0)
 
 
 class ReleaseStepTest(unittest.TestCase):
@@ -147,7 +201,7 @@ echo "$*" >> "$CALLS"
             (tmp / "gh").chmod(0o755)
             (tmp / "calls").touch()
             env = {"PATH": f"{tmp}:{os.environ['PATH']}", "CALLS": str(tmp / "calls"), "THERE": " ".join(there),
-                   "GH_TOKEN": "none", "REPO": "o/r", "SHA": "abc", "VERSION": "v1.0.0", "MAJOR": "v1",
+                   "GH_TOKEN": "none", "REPO": "o/r", "COMMIT": "abc", "VERSION": "v1.0.0", "MAJOR": "v1",
                    "RUNNER_TEMP": "/notes", "GITHUB_STEP_SUMMARY": str(tmp / "summary")}
             subprocess.run(["bash", "-e", "-o", "pipefail", "-c", script], env=env, check=True, capture_output=True)
             return (tmp / "calls").read_text().splitlines()
@@ -191,10 +245,11 @@ class ShapeTest(unittest.TestCase):
         perms = {k: v for k, v in app["with"].items() if k.startswith("permission-")}
         self.assertEqual(perms, {"permission-contents": "write", "permission-workflows": "write"})
 
-    def test_it_releases_the_commit_ci_passed_on_and_checks_it_is_mains_head(self):
+    def test_the_commit_is_checked_before_any_of_its_files_is_here(self):
         steps = load()["jobs"]["release"]["steps"]
-        self.assertEqual(steps[0]["with"]["ref"], "${{ github.event.workflow_run.head_sha }}")
-        self.assertIn('[[ "$head" == "$SHA" ]]', steps[1]["run"])
+        self.assertEqual(steps[0]["env"]["SHA"], "${{ github.event.workflow_run.head_sha }}")
+        self.assertNotIn("uses", steps[0])
+        self.assertEqual(steps[1]["with"]["ref"], "${{ github.event.workflow_run.head_sha }}")
 
     def test_python_never_looks_in_the_checkout(self):
         for s in load()["jobs"]["release"]["steps"]:
