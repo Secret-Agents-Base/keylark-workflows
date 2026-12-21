@@ -18,6 +18,9 @@ on:
   pull_request:
 jobs:
   release:
+    permissions:
+      contents: read
+      id-token: write          # lets the run prove to your cell which repository it is; it is not a key
     uses: Secret-Agents-Base/keylark-workflows/.github/workflows/app-release.yml@v1
     with:
       slug: hello                # your app's slug, as /keylark/manifest.json says
@@ -25,7 +28,10 @@ jobs:
 ```
 
 Today `app-release` builds and checks your app. It does not publish it yet: signing in to your cell's registry and
-rolling the app out arrive in a later `v1` release, and your file stays the same.
+rolling the app out arrive in a later `v1` release.
+
+Keep both `permissions` lines. GitHub lets our workflow use only what your file grants, so publishing can't work
+without `id-token: write`. Today no job uses it, and the jobs that run your tests and your Dockerfile never get it.
 
 ### What it does
 

@@ -6,10 +6,13 @@ with the step's environment. Run: python3 -m unittest tests/steps_test.py (needs
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import os
 import re
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -103,6 +106,30 @@ class CheckManifestTest(unittest.TestCase):
         v0 = GOOD_MANIFEST | {"manifest_version": 0, "licence": "example.app.hello"}
         self.assert_refused(self.check(v0), "display is not a field of manifest_version 0")
 
+    def test_a_customers_app_may_not_take_keylarks_slug_prefix(self) -> None:
+        def named(slug: str, **over: object) -> dict:
+            return GOOD_MANIFEST | {"slug": slug, "permissions": []} | over
+        words = "is kept for Keylark's own apps"
+        self.assert_refused(self.check(named("keylark"), slug="keylark"), words)
+        self.assert_refused(self.check(named("keylark-hello"), slug="keylark-hello"), words)
+        self.assert_refused(self.check(named("keylark-hello", publisher="customer"), slug="keylark-hello"), words)
+        v1 = named("keylark-hello", manifest_version=1, licence="example.app.hello")
+        self.assert_refused(self.check(v1, slug="keylark-hello"), words)
+        # Whether a Keylark app is in the catalogue is the register's to say; a slug that only resembles it is free.
+        for ok, slug in ((named("keylark-hello", publisher="keylark", licence="keylark.app.hello"), "keylark-hello"),
+                         (named("keylarkish"), "keylarkish")):
+            with self.subTest(slug=slug):
+                result = self.check(ok, slug=slug)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_customers_app_may_not_name_a_keylark_apps_licence(self) -> None:
+        for version in (0, 1):
+            with self.subTest(version=version):
+                m = {k: v for k, v in GOOD_MANIFEST.items() if k != "display"} | {"manifest_version": version}
+                self.assert_refused(self.check(m | {"licence": "keylark.app.hello"}), "is a Keylark app's licence")
+                result = self.check(m | {"licence": "example.app.hello"})
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_an_unknown_manifest_version_is_refused(self) -> None:
         self.assert_refused(self.check(GOOD_MANIFEST | {"manifest_version": 3}), "knows 0, 1 and 2")
 
@@ -158,6 +185,63 @@ class CheckInputsTest(unittest.TestCase):
                 self.assertIn(words, result.stdout)
 
 
+class ReadImageTest(unittest.TestCase):
+    """The manifest comes from the topmost layer that has it, and a layer above can delete it."""
+
+    def read(self, *layers: dict[str, bytes]) -> subprocess.CompletedProcess[str]:
+        """Runs the step on an OCI layout with these layers, lowest first, each a map of file name to content."""
+        with tempfile.TemporaryDirectory() as tmp:
+            blobs = Path(tmp) / "layout" / "blobs" / "sha256"
+            blobs.mkdir(parents=True)
+
+            def put(data: bytes) -> str:
+                name = hashlib.sha256(data).hexdigest()
+                (blobs / name).write_bytes(data)
+                return f"sha256:{name}"
+
+            def layer(files: dict[str, bytes]) -> dict:
+                buf = io.BytesIO()
+                with tarfile.open(fileobj=buf, mode="w") as tar:
+                    for name, content in files.items():
+                        info = tarfile.TarInfo(name)
+                        info.size = len(content)
+                        tar.addfile(info, io.BytesIO(content))
+                return {"mediaType": "application/vnd.oci.image.layer.v1.tar", "digest": put(buf.getvalue())}
+
+            image = put(json.dumps({"layers": [layer(files) for files in layers]}).encode())
+            attestation = put(json.dumps({"layers": [
+                {"digest": put(kind.encode()), "annotations": {"in-toto.io/predicate-type": kind}}
+                for kind in ("https://spdx.dev/Document", "https://slsa.dev/provenance/v1")
+            ]}).encode())
+            index = put(json.dumps({"manifests": [
+                {"digest": image},
+                {"digest": attestation, "annotations": {"vnd.docker.reference.type": "attestation-manifest"}},
+            ]}).encode())
+            output = Path(tmp) / "output"
+            output.touch()
+            result = run_bash(
+                step_script("read-image"),
+                {"LAYOUT": str(blobs.parents[1]), "DIGEST": index, "OUT": f"{tmp}/out", "GITHUB_OUTPUT": str(output)},
+                Path(tmp),
+            )
+            found = Path(tmp) / "out" / "keylark-manifest.json"
+            result.manifest = found.read_bytes() if found.exists() else None  # type: ignore[attr-defined]
+            return result
+
+    def test_the_topmost_manifest_is_read(self) -> None:
+        result = self.read({"keylark/manifest.json": b"old"}, {"./keylark/manifest.json": b"new"}, {"app": b"x"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.manifest, b"new")
+
+    def test_a_deleted_manifest_is_not_read(self) -> None:
+        # The file, the folder's content, and the folder itself: three ways a later layer deletes it.
+        for whiteout in ("keylark/.wh.manifest.json", "keylark/.wh..wh..opq", ".wh.keylark"):
+            with self.subTest(whiteout):
+                result = self.read({"keylark/manifest.json": b"old"}, {whiteout: b""})
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("has no /keylark/manifest.json", result.stdout)
+
+
 class WorkflowShapeTest(unittest.TestCase):
     """The rules the file's header promises."""
 
@@ -175,6 +259,13 @@ class WorkflowShapeTest(unittest.TestCase):
         for job_id, job in text["jobs"].items():
             with self.subTest(job=job_id):
                 self.assertEqual(job.get("permissions"), {"contents": "read"})
+
+    def test_the_readme_caller_grants_what_publishing_needs(self) -> None:
+        # GitHub lets a called workflow lower the caller's permissions, never raise them. A caller's file without
+        # id-token: write would break on the v1 release that signs in.
+        readme = (ROOT / "README.md").read_text()
+        caller = yaml.safe_load(re.search(r"```yaml\n(.*?)```", readme, re.S).group(1))
+        self.assertEqual(caller["jobs"]["release"]["permissions"], {"contents": "read", "id-token": "write"})
 
     def test_every_action_is_pinned_to_a_commit(self) -> None:
         for path in (ROOT / ".github" / "workflows").glob("*.yml"):

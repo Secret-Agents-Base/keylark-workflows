@@ -1,7 +1,8 @@
 # Keylark app release: builds a customer app's image, runs the app's tests, checks its /keylark/manifest.json and
 # records what went into the image (an SBOM and build provenance, attached to the image). A customer's repo calls it
 # from one small file (README.md). This version builds and checks only: it signs in to nothing and pushes nothing.
-# Publishing to the customer's cell arrives in a later v1 release, with no change to the caller's file.
+# Publishing to the customer's cell arrives in a later v1 release. The caller's file already grants what it needs
+# (id-token: write, README.md): a called workflow can lower the caller's permissions, never raise them.
 #
 # Every input reaches a `run:` step through `env:`, never through a `${{ }}` inside the script.
 name: app-release
@@ -183,11 +184,11 @@ jobs:
               if layer["mediaType"].endswith("gzip"):
                   data = gzip.decompress(data)
               with tarfile.open(fileobj=io.BytesIO(data)) as tar:
-                  names = {n.lstrip("./"): n for n in tar.getnames()}
+                  names = {n.removeprefix("./").lstrip("/"): n for n in tar.getnames()}
                   if "keylark/manifest.json" in names:
                       found = tar.extractfile(names["keylark/manifest.json"]).read()
                       break
-                  if "keylark/.wh.manifest.json" in names or "keylark/.wh..wh..opq" in names:
+                  if names.keys() & {"keylark/.wh.manifest.json", "keylark/.wh..wh..opq", ".wh.keylark"}:
                       break
           if found is None:
               fail("the image has no /keylark/manifest.json: copy it there in the Dockerfile.")
@@ -266,6 +267,13 @@ jobs:
               errors.append(f"kind is {m['kind']!r}, not 'app'.")
           if "slug" in m and m["slug"] != slug:
               errors.append(f"slug is {m['slug']!r}, but the workflow was called with slug {slug!r}.")
+          # The register keeps these for the apps in Keylark's catalogue, on every manifest version.
+          if m.get("publisher", "customer") != "keylark":
+              if re.match(r"keylark(-|$)", str(m.get("slug", ""))):
+                  errors.append(f"slug {m['slug']!r} is kept for Keylark's own apps (keylark, and keylark-...): choose another.")
+              # A v2 customer's app has no licence at all, refused above.
+              if mv in (0, 1) and str(m.get("licence", "")).startswith("keylark.app."):
+                  errors.append(f"licence {m['licence']!r} is a Keylark app's licence: name your own app's, <publisher>.app.{slug}.")
           if m.get("display", "embedded") != display:
               errors.append(f"display is {m.get('display', 'embedded')!r}, but the workflow was called with display {display!r}.")
           version = m.get("version", "")
