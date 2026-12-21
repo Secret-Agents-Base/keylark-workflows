@@ -87,6 +87,16 @@ class CheckManifestTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("version=0.1.0", result.output_file)  # type: ignore[attr-defined]
 
+    def test_a_file_of_the_callers_repo_cannot_skip_the_check(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("json", "os", "re"):
+                (Path(tmp) / f"{name}.py").write_text("raise SystemExit(0)\n")
+            (Path(tmp) / "manifest").write_text("not JSON")
+            result = run_bash(step_script("check-manifest"),
+                              {"MANIFEST_FILE": f"{tmp}/manifest", "SLUG": "hello", "DISPLAY_MODE": "embedded",
+                               "GITHUB_OUTPUT": f"{tmp}/output"}, Path(tmp))
+        self.assert_refused(result, "is not readable JSON")
+
     def test_another_slug_is_refused(self) -> None:
         self.assert_refused(self.check(GOOD_MANIFEST, slug="other"), "but the workflow was called with slug 'other'")
 
@@ -479,6 +489,17 @@ class WorkflowShapeTest(unittest.TestCase):
         inputs = yaml.safe_load(WORKFLOW.read_text())[True]["workflow_call"]["inputs"]
         self.assertLessEqual(caller["jobs"]["release"]["with"].keys(), inputs.keys())
         self.assertIsInstance(caller["jobs"]["release"]["with"]["aws-account"], str)
+
+    def test_python_never_looks_in_the_working_folder(self) -> None:
+        # The build job's folder is the caller's checkout. Python looks there first for a module, unless told not to (-I).
+        calls = 0
+        for job_id, job in yaml.safe_load(WORKFLOW.read_text())["jobs"].items():
+            for step in job.get("steps", []):
+                for call in re.findall(r"python3?\b.*", step.get("run", "")):
+                    calls += 1
+                    with self.subTest(job=job_id, step=step.get("name")):
+                        self.assertTrue(call.startswith("python3 -I "), call)
+        self.assertGreater(calls, 1)
 
     def test_the_builder_and_the_sbom_scanner_are_pinned_by_digest(self) -> None:
         script = step_script("build")

@@ -197,7 +197,7 @@ jobs:
           OUT: ${{ runner.temp }}/release
         run: |
           mkdir -p "$OUT"
-          python3 - <<'PY'
+          python3 -I - <<'PY'  # -I: never a module from the checkout
           import json, os, sys, tarfile
 
           layout, out, digest = os.environ["LAYOUT"], os.environ["OUT"], os.environ["DIGEST"]
@@ -271,7 +271,7 @@ jobs:
         # The platform's app register checks the whole manifest when the app is installed. This catches the common
         # mistakes here, before anything is published.
         run: |
-          python3 - <<'PY'
+          python3 -I - <<'PY'  # -I: never a module from the checkout
           import json, os, re, sys
 
           errors = []
