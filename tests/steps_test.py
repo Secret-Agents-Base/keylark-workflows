@@ -39,6 +39,25 @@ def run_bash(script: str, env: dict[str, str], cwd: Path) -> subprocess.Complete
     )
 
 
+class TestCommandTest(unittest.TestCase):
+    """The caller's test-command, run as the test job runs it."""
+
+    def run_tests(self, command: str) -> subprocess.CompletedProcess[str]:
+        steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["test"]["steps"]
+        script = next(step["run"] for step in steps if "TEST_COMMAND" in step.get("env", {}))
+        with tempfile.TemporaryDirectory() as tmp:
+            return run_bash(script, {"CONTEXT": ".", "TEST_COMMAND": command}, Path(tmp))
+
+    def test_any_line_or_part_that_fails_fails_the_tests(self) -> None:
+        for command in ("false", "false\ntrue", "true\nfalse\necho after", "false | cat"):
+            with self.subTest(command=command):
+                self.assertNotEqual(self.run_tests(command).returncode, 0)
+
+    def test_every_line_runs_when_all_pass(self) -> None:
+        result = self.run_tests("echo one\necho two | cat")
+        self.assertEqual((result.returncode, result.stdout), (0, "one\ntwo\n"))
+
+
 class CheckManifestTest(unittest.TestCase):
     def check(self, manifest: object, slug: str = "hello", display: str = "embedded") -> subprocess.CompletedProcess[str]:
         with tempfile.TemporaryDirectory() as tmp:
@@ -267,10 +286,18 @@ class WorkflowShapeTest(unittest.TestCase):
         caller = yaml.safe_load(re.search(r"```yaml\n(.*?)```", readme, re.S).group(1))
         self.assertEqual(caller["jobs"]["release"]["permissions"], {"contents": "read", "id-token": "write"})
 
+    def test_the_builder_and_the_sbom_scanner_are_pinned_by_digest(self) -> None:
+        script = step_script("build")
+        for image in (r"--driver-opt \"?image=(\S+?)\"?\s", r"--sbom=generator=(\S+)"):
+            with self.subTest(image=image):
+                found = re.findall(image, script)
+                self.assertEqual(len(found), 1, script)
+                self.assertRegex(found[0], r"@sha256:[0-9a-f]{64}$")
+
     def test_every_action_is_pinned_to_a_commit(self) -> None:
         for path in (ROOT / ".github" / "workflows").glob("*.yml"):
             for line in path.read_text().splitlines():
-                m = re.search(r"uses:\s*(\S+)", line)
+                m = re.match(r"\s*(?:-\s+)?uses:\s*(\S+)", line)
                 if m and not m.group(1).startswith("./"):
                     with self.subTest(file=path.name, uses=m.group(1)):
                         self.assertRegex(m.group(1), r"@[0-9a-f]{40}$")

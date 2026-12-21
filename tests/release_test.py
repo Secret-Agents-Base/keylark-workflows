@@ -86,9 +86,21 @@ class VersionStepTest(unittest.TestCase):
         self.assertEqual(out["major"], "v2")
 
     def test_a_version_already_on_this_commit_releases_nothing(self):
-        result, out = self.run_step("## v1.0.0\n\n- the first\n", {"v1.0.0": "head"})
+        result, out = self.run_step("## v1.0.0\n\n- the first\n", {"v1.0.0": "head", "v1": "head"})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(out, {"release": "false"})
+
+    def test_a_run_that_stopped_before_the_major_tag_moved_is_finished(self):
+        for tags in ({"v1.0.0": "head"}, {"v1.0.0": "head", "v1": "old"}):
+            with self.subTest(tags):
+                result, out = self.run_step("## v1.0.0\n\n- the first\n", tags)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(out, {"release": "true", "version": "v1.0.0", "major": "v1"})
+                self.assertEqual(result.notes, "- the first\n")  # type: ignore[attr-defined]
+
+    def test_an_older_version_never_takes_the_major_tag_back(self):
+        result, _ = self.run_step("## v1.0.0\n\n- the first\n", {"v1.0.0": "head", "v1.1.0": "old", "v1": "old"})
+        self.assert_refused(result, "is not above v1.1.0")
 
     def test_refusals(self):
         cases = [
@@ -104,6 +116,43 @@ class VersionStepTest(unittest.TestCase):
             with self.subTest(words=words, changelog=changelog):
                 result, _ = self.run_step(changelog, tags)
                 self.assert_refused(result, words)
+
+
+class ReleaseStepTest(unittest.TestCase):
+    """The step that makes the release and moves the major tag, against a gh that only writes down what it is asked."""
+
+    def run_step(self, *there: str) -> list[str]:
+        """there: what GitHub already has, 'release' and 'major'. Returns the calls that change something."""
+        script = next(s["run"] for s in load()["jobs"]["release"]["steps"] if "gh release create" in s.get("run", ""))
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            (tmp / "gh").write_text('''#!/bin/bash
+case "$*" in
+  "release view "*) [[ " $THERE " == *" release "* ]]; exit ;;
+  *"git/ref/tags/"*) [[ " $THERE " == *" major "* ]]; exit ;;
+esac
+echo "$*" >> "$CALLS"
+''')
+            (tmp / "gh").chmod(0o755)
+            (tmp / "calls").touch()
+            env = {"PATH": f"{tmp}:{os.environ['PATH']}", "CALLS": str(tmp / "calls"), "THERE": " ".join(there),
+                   "GH_TOKEN": "none", "REPO": "o/r", "SHA": "abc", "VERSION": "v1.0.0", "MAJOR": "v1",
+                   "RUNNER_TEMP": "/notes", "GITHUB_STEP_SUMMARY": str(tmp / "summary")}
+            subprocess.run(["bash", "-e", "-o", "pipefail", "-c", script], env=env, check=True, capture_output=True)
+            return (tmp / "calls").read_text().splitlines()
+
+    CREATE = "release create v1.0.0 --repo o/r --target abc --title v1.0.0 --notes-file /notes/notes.md"
+
+    def test_the_first_release_makes_both_tags(self):
+        self.assertEqual(self.run_step(), [self.CREATE,
+                                           "api -X POST repos/o/r/git/refs -f ref=refs/tags/v1 -f sha=abc --silent"])
+
+    def test_a_later_release_moves_the_major_tag(self):
+        self.assertEqual(self.run_step("major"), [
+            self.CREATE, "api -X PATCH repos/o/r/git/refs/tags/v1 -f sha=abc -F force=true --silent"])
+
+    def test_a_release_already_made_is_not_made_again(self):
+        self.assertEqual(self.run_step("release"), ["api -X POST repos/o/r/git/refs -f ref=refs/tags/v1 -f sha=abc --silent"])
 
 
 class ShapeTest(unittest.TestCase):

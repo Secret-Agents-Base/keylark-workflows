@@ -98,19 +98,20 @@ jobs:
                   remote[name[:-3]] = sha  # an annotated tag's commit
               else:
                   remote.setdefault(name, sha)
-          if version in remote:
-              if remote[version] == os.environ["SHA"]:
-                  print(f"{version} is already on this commit: nothing to release.")
-                  out(release="false")
-                  sys.exit(0)
+          if version in remote and remote[version] != os.environ["SHA"]:
               fail(f"{version} is already a tag, on {remote[version][:12]}: an exact tag never moves. Raise the version.")
 
           def key(v):
               return tuple(int(x) for x in v[1:].split("."))
           same_major = [t for t in remote if re.fullmatch(rf"{major}\.\d+\.\d+", t)]
-          higher = [t for t in same_major if key(t) >= key(version)]
+          higher = [t for t in same_major if key(t) > key(version)]
           if higher:
               fail(f"{version} is not above {max(higher, key=key)}, already released: {major} only moves forward.")
+          if version in remote and remote.get(major) == os.environ["SHA"]:
+              print(f"{version} and {major} are already on this commit: nothing to release.")
+              out(release="false")
+              sys.exit(0)
+          # The version on this commit and the major tag elsewhere: a run stopped halfway, and this one finishes it.
 
           with open(os.path.join(os.environ["RUNNER_TEMP"], "notes.md"), "w", encoding="utf-8") as f:
               f.write(notes + "\n")
@@ -139,8 +140,10 @@ jobs:
           MAJOR: ${{ steps.version.outputs.major }}
         run: |
           # The release makes the exact tag on the commit ci.yml passed on.
-          gh release create "$VERSION" --repo "$REPO" --target "$SHA" --title "$VERSION" \
-            --notes-file "$RUNNER_TEMP/notes.md"
+          if ! gh release view "$VERSION" --repo "$REPO" >/dev/null 2>&1; then
+            gh release create "$VERSION" --repo "$REPO" --target "$SHA" --title "$VERSION" \
+              --notes-file "$RUNNER_TEMP/notes.md"
+          fi
           if gh api "repos/$REPO/git/ref/tags/$MAJOR" --silent 2>/dev/null; then
             gh api -X PATCH "repos/$REPO/git/refs/tags/$MAJOR" -f sha="$SHA" -F force=true --silent
           else

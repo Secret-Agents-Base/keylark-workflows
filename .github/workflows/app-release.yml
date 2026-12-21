@@ -31,7 +31,7 @@ on:
         type: string
         default: ""
       test-command:
-        description: The app's tests, run with bash in `context` before the build, in a job that holds no token. Empty runs none.
+        description: The app's tests, run with bash in `context` before the build, in a job that holds no token. It starts from a fresh checkout, so install what the tests need first. Any line that fails fails the run. Empty runs none.
         type: string
         default: ""
     outputs:
@@ -63,7 +63,7 @@ jobs:
           TEST_COMMAND: ${{ inputs.test-command }}
         run: |
           cd -- "$CONTEXT"
-          bash -c "$TEST_COMMAND"
+          bash -e -o pipefail -c "$TEST_COMMAND"  # any line that fails, or any part of a pipe, fails the tests
 
   build:
     name: Build and check
@@ -125,7 +125,10 @@ jobs:
           SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
         run: |
           # A builder of its own: the default docker driver cannot attach an SBOM or provenance.
-          docker buildx create --name keylark-release --driver docker-container --use >/dev/null
+          # The builder and the SBOM scanner are pinned by digest, so a release here is what changes them.
+          docker buildx create --name keylark-release --driver docker-container \
+            --driver-opt "image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c" \
+            --use >/dev/null
           args=(--build-arg "SLUG=$SLUG" --build-arg "APP_DISPLAY=$DISPLAY_MODE")
           while IFS= read -r line; do args+=(--build-arg "$line"); done < "$ARGS_FILE"
           out="$RUNNER_TEMP/image"
@@ -136,7 +139,7 @@ jobs:
             --label "org.opencontainers.image.source=$SOURCE_URL" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --provenance=mode=max \
-            --sbom=true \
+            --sbom=generator=docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430 \
             --metadata-file "$RUNNER_TEMP/build-metadata.json" \
             --output "type=oci,dest=$out,tar=false" \
             "$CONTEXT"
