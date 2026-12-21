@@ -38,7 +38,7 @@ on:
         type: string
         default: ""
       test-command:
-        description: The app's tests, run with bash in `context` before the build, in a job that holds no token. Empty runs none.
+        description: The app's tests, run with bash in `context` before the build, in a job that holds no token. It starts from a fresh checkout, so install what the tests need first. Any line that fails fails the run. Empty runs none.
         type: string
         default: ""
       cell:
@@ -85,7 +85,7 @@ jobs:
           TEST_COMMAND: ${{ inputs.test-command }}
         run: |
           cd -- "$CONTEXT"
-          bash -c "$TEST_COMMAND"
+          bash -e -o pipefail -c "$TEST_COMMAND"  # any line that fails, or any part of a pipe, fails the tests
 
   build:
     name: Build and check
@@ -164,7 +164,10 @@ jobs:
           SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
         run: |
           # A builder of its own: the default docker driver cannot attach an SBOM or provenance.
-          docker buildx create --name keylark-release --driver docker-container --use >/dev/null
+          # The builder and the SBOM scanner are pinned by digest, so a release here is what changes them.
+          docker buildx create --name keylark-release --driver docker-container \
+            --driver-opt "image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c" \
+            --use >/dev/null
           args=(--build-arg "SLUG=$SLUG" --build-arg "APP_DISPLAY=$DISPLAY_MODE")
           while IFS= read -r line; do args+=(--build-arg "$line"); done < "$ARGS_FILE"
           out="$RUNNER_TEMP/image"
@@ -175,7 +178,7 @@ jobs:
             --label "org.opencontainers.image.source=$SOURCE_URL" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --provenance=mode=max \
-            --sbom=true \
+            --sbom=generator=docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430 \
             --metadata-file "$RUNNER_TEMP/build-metadata.json" \
             --output "type=oci,dest=$out,tar=false" \
             "$CONTEXT"
@@ -195,13 +198,16 @@ jobs:
         run: |
           mkdir -p "$OUT"
           python3 - <<'PY'
-          import gzip, io, json, os, sys, tarfile
+          import json, os, sys, tarfile
 
           layout, out, digest = os.environ["LAYOUT"], os.environ["OUT"], os.environ["DIGEST"]
 
-          def blob(d):
+          def path_of(d):
               algo, hexd = d.split(":", 1)
-              with open(os.path.join(layout, "blobs", algo, hexd), "rb") as f:
+              return os.path.join(layout, "blobs", algo, hexd)
+
+          def blob(d):
+              with open(path_of(d), "rb") as f:
                   return f.read()
 
           def fail(msg):
@@ -219,15 +225,19 @@ jobs:
           # The manifest file, from the topmost layer that has it (a whiteout above it means it was deleted).
           found = None
           for layer in reversed(json.loads(blob(images[0]["digest"]))["layers"]):
-              data = blob(layer["digest"])
-              if layer["mediaType"].endswith("gzip"):
-                  data = gzip.decompress(data)
-              with tarfile.open(fileobj=io.BytesIO(data)) as tar:
-                  names = {n.removeprefix("./").lstrip("/"): n for n in tar.getnames()}
-                  if "keylark/manifest.json" in names:
-                      found = tar.extractfile(names["keylark/manifest.json"]).read()
+              try:  # from the file, so a layer of several GB is never held in memory
+                  tar = tarfile.open(path_of(layer["digest"]), "r:*")
+              except tarfile.ReadError:
+                  fail(f"{layer['digest']} is not a tar or gzip layer, so /keylark/manifest.json can't be looked for in "
+                       "it: copy the manifest in a step after it.")
+              with tar:
+                  files = {m.name.removeprefix("./").lstrip("/"): m for m in tar}
+                  if "keylark/manifest.json" in files:
+                      if not files["keylark/manifest.json"].isreg():
+                          fail("/keylark/manifest.json is a link or a folder in the image: copy the file itself there.")
+                      found = tar.extractfile(files["keylark/manifest.json"]).read()
                       break
-                  if names.keys() & {"keylark/.wh.manifest.json", "keylark/.wh..wh..opq", ".wh.keylark"}:
+                  if files.keys() & {"keylark/.wh.manifest.json", "keylark/.wh..wh..opq", ".wh.keylark"}:
                       break
           if found is None:
               fail("the image has no /keylark/manifest.json: copy it there in the Dockerfile.")
@@ -282,8 +292,9 @@ jobs:
                   errors.append(f"it has no {key}.")
           # v2 says who publishes the app: a customer's own app has no licence entry; Keylark's apps keep theirs.
           mv = m.get("manifest_version")
-          if mv not in (0, 1, 2, None):
+          if "manifest_version" in m and (type(mv) is not int or mv not in (0, 1, 2)):
               errors.append(f"manifest_version is {mv!r}; this workflow knows 0, 1 and 2.")
+              mv = None
           if mv in (0, 1):
               if "licence" not in m:
                   errors.append("it has no licence.")
@@ -327,8 +338,9 @@ jobs:
           seen = set()
           for p in perms:
               key = p.get("key", "") if isinstance(p, dict) else ""
-              if not key.startswith(f"{slug}:"):
+              if not isinstance(key, str) or not key.startswith(f"{slug}:"):
                   errors.append(f"permission {key!r} is outside the app's own prefix, {slug}:.")
+                  continue
               if key in seen:
                   errors.append(f"permission {key!r} is declared twice.")
               seen.add(key)

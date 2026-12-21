@@ -24,7 +24,9 @@ jobs:
     uses: Secret-Agents-Base/keylark-workflows/.github/workflows/app-release.yml@v1
     with:
       slug: hello                # your app's slug, as /keylark/manifest.json says
-      test-command: npm test     # your tests; leave out to run none
+      test-command: |            # your tests; leave out to run none
+        npm ci
+        npm test
       cell: example-dev          # these three come from Keylark; leave all three out to build and check only
       aws-account: "123456789012"   # keep the quotes
       aws-region: eu-central-1
@@ -39,7 +41,9 @@ never do, and the job that pushes runs none of your code. There is no key to sto
 
 ### What it does
 
-1. Runs your tests (`test-command`, in `context`), in a job that holds no token.
+1. Runs your tests (`test-command`, in `context`), in a job that holds no token. The job starts from a fresh checkout,
+   and any line that fails stops the release. Give each command a line of its own: in `a && b`, bash goes on to the next
+   line when `a` fails.
 2. Builds your image for `linux/amd64`, with `SLUG` and `APP_DISPLAY` as build arguments.
 3. Reads `/keylark/manifest.json` from the built image and checks it: the slug and display match what you called it
    with, the fields your manifest version needs are there, and every permission starts with `<slug>:`. The platform

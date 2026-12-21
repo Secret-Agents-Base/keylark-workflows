@@ -6,12 +6,15 @@ with the step's environment. Run: python3 -m unittest tests/steps_test.py (needs
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import io
 import json
 import os
 import re
+import resource
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -39,6 +42,25 @@ def run_bash(script: str, env: dict[str, str], cwd: Path) -> subprocess.Complete
         # As the runner starts a `run:` step that names no shell: -e, and no pipefail.
         ["bash", "-e", "-c", script], env=full_env, cwd=cwd, text=True, capture_output=True
     )
+
+
+class TestCommandTest(unittest.TestCase):
+    """The caller's test-command, run as the test job runs it."""
+
+    def run_tests(self, command: str) -> subprocess.CompletedProcess[str]:
+        steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["test"]["steps"]
+        script = next(step["run"] for step in steps if "TEST_COMMAND" in step.get("env", {}))
+        with tempfile.TemporaryDirectory() as tmp:
+            return run_bash(script, {"CONTEXT": ".", "TEST_COMMAND": command}, Path(tmp))
+
+    def test_any_line_or_part_that_fails_fails_the_tests(self) -> None:
+        for command in ("false", "false\ntrue", "true\nfalse\necho after", "false | cat"):
+            with self.subTest(command=command):
+                self.assertNotEqual(self.run_tests(command).returncode, 0)
+
+    def test_every_line_runs_when_all_pass(self) -> None:
+        result = self.run_tests("echo one\necho two | cat")
+        self.assertEqual((result.returncode, result.stdout), (0, "one\ntwo\n"))
 
 
 class CheckManifestTest(unittest.TestCase):
@@ -134,6 +156,17 @@ class CheckManifestTest(unittest.TestCase):
 
     def test_an_unknown_manifest_version_is_refused(self) -> None:
         self.assert_refused(self.check(GOOD_MANIFEST | {"manifest_version": 3}), "knows 0, 1 and 2")
+
+    def test_fields_of_another_type_are_refused_in_words(self) -> None:
+        for over, words in (({"manifest_version": [1]}, "manifest_version is [1]"),
+                            ({"manifest_version": True}, "manifest_version is True"),
+                            ({"permissions": [{"key": 7}]}, "permission 7 is outside"),
+                            ({"permissions": [{"key": ["hello:view"]}]}, "is outside the app's own prefix"),
+                            ({"permissions": ["hello:view"]}, "is outside the app's own prefix")):
+            with self.subTest(words):
+                result = self.check({**GOOD_MANIFEST, **over})
+                self.assert_refused(result, words)
+                self.assertNotIn("Traceback", result.stderr)
 
     def test_a_bad_version_is_refused(self) -> None:
         self.assert_refused(self.check({**GOOD_MANIFEST, "version": "1.0"}), "not a semantic version")
@@ -312,8 +345,9 @@ class PublishTest(unittest.TestCase):
 class ReadImageTest(unittest.TestCase):
     """The manifest comes from the topmost layer that has it, and a layer above can delete it."""
 
-    def read(self, *layers: dict[str, bytes]) -> subprocess.CompletedProcess[str]:
-        """Runs the step on an OCI layout with these layers, lowest first, each a map of file name to content."""
+    def read(self, *layers: dict[str, bytes | None] | bytes) -> subprocess.CompletedProcess[str]:
+        """Runs the step on an OCI layout with these layers, lowest first, each a map of file name to content (None is a
+        link to somewhere else) or a blob as it is."""
         with tempfile.TemporaryDirectory() as tmp:
             blobs = Path(tmp) / "layout" / "blobs" / "sha256"
             blobs.mkdir(parents=True)
@@ -323,11 +357,17 @@ class ReadImageTest(unittest.TestCase):
                 (blobs / name).write_bytes(data)
                 return f"sha256:{name}"
 
-            def layer(files: dict[str, bytes]) -> dict:
+            def layer(files: dict[str, bytes | None] | bytes) -> dict:
+                if isinstance(files, bytes):
+                    return {"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": put(files)}
                 buf = io.BytesIO()
                 with tarfile.open(fileobj=buf, mode="w") as tar:
                     for name, content in files.items():
                         info = tarfile.TarInfo(name)
+                        if content is None:
+                            info.type, info.linkname = tarfile.SYMTYPE, "/elsewhere/manifest.json"
+                            tar.addfile(info)
+                            continue
                         info.size = len(content)
                         tar.addfile(info, io.BytesIO(content))
                 return {"mediaType": "application/vnd.oci.image.layer.v1.tar", "digest": put(buf.getvalue())}
@@ -356,6 +396,32 @@ class ReadImageTest(unittest.TestCase):
         result = self.read({"keylark/manifest.json": b"old"}, {"./keylark/manifest.json": b"new"}, {"app": b"x"})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.manifest, b"new")
+
+    def test_a_large_layer_above_the_manifest_is_never_held_in_memory(self) -> None:
+        class Zeros(io.RawIOBase):
+            def read(self, size: int = -1) -> bytes:
+                return bytes(size)
+
+        size = 600 * 1024 * 1024
+        blob = io.BytesIO()
+        with gzip.GzipFile(fileobj=blob, mode="wb", compresslevel=1) as zipped, tarfile.open(fileobj=zipped, mode="w|") as tar:
+            info = tarfile.TarInfo("app/model.bin")
+            info.size = size
+            tar.addfile(info, Zeros())
+        result = self.read({"keylark/manifest.json": b"found"}, blob.getvalue())
+        self.assertEqual((result.returncode, result.manifest), (0, b"found"), result.stdout + result.stderr)
+        peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+        self.assertLess(peak, size // 2)
+
+    def test_a_manifest_or_layer_it_cannot_read_is_refused_in_words(self) -> None:
+        for layers, words in ((({"keylark/manifest.json": None},), "is a link"),
+                              ((b"\x28\xb5\x2f\xfd not gzip",), "is not a tar or gzip layer")):
+            with self.subTest(words):
+                result = self.read(*layers)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("::error::", result.stdout)
+                self.assertIn(words, result.stdout)
+                self.assertNotIn("Traceback", result.stderr)
 
     def test_a_deleted_manifest_is_not_read(self) -> None:
         # The file, the folder's content, and the folder itself: three ways a later layer deletes it.
@@ -414,10 +480,18 @@ class WorkflowShapeTest(unittest.TestCase):
         self.assertLessEqual(caller["jobs"]["release"]["with"].keys(), inputs.keys())
         self.assertIsInstance(caller["jobs"]["release"]["with"]["aws-account"], str)
 
+    def test_the_builder_and_the_sbom_scanner_are_pinned_by_digest(self) -> None:
+        script = step_script("build")
+        for image in (r"--driver-opt \"?image=(\S+?)\"?\s", r"--sbom=generator=(\S+)"):
+            with self.subTest(image=image):
+                found = re.findall(image, script)
+                self.assertEqual(len(found), 1, script)
+                self.assertRegex(found[0], r"@sha256:[0-9a-f]{64}$")
+
     def test_every_action_is_pinned_to_a_commit(self) -> None:
         for path in (ROOT / ".github" / "workflows").glob("*.yml"):
             for line in path.read_text().splitlines():
-                m = re.search(r"uses:\s*(\S+)", line)
+                m = re.match(r"\s*(?:-\s+)?uses:\s*(\S+)", line)
                 if m and not m.group(1).startswith("./"):
                     with self.subTest(file=path.name, uses=m.group(1)):
                         self.assertRegex(m.group(1), r"@[0-9a-f]{40}$")
