@@ -21,11 +21,12 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / ".github" / "workflows" / "app-release.yml"
+CELL = {"CELL": "example-dev", "AWS_ACCOUNT": "123456789012", "CELL_REGION": "eu-central-1"}
 GOOD_MANIFEST = json.loads((ROOT / "tests" / "fixtures" / "hello" / "keylark" / "manifest.json").read_text())
 
 
-def step_script(step_id: str) -> str:
-    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["build"]["steps"]
+def step_script(step_id: str, job: str = "build") -> str:
+    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"][job]["steps"]
     for step in steps:
         if step.get("id") == step_id:
             return step["run"]
@@ -35,7 +36,8 @@ def step_script(step_id: str) -> str:
 def run_bash(script: str, env: dict[str, str], cwd: Path) -> subprocess.CompletedProcess[str]:
     full_env = {"PATH": os.environ["PATH"], "HOME": os.environ.get("HOME", "/tmp"), **env}
     return subprocess.run(
-        ["bash", "-e", "-o", "pipefail", "-c", script], env=full_env, cwd=cwd, text=True, capture_output=True
+        # As the runner starts a `run:` step that names no shell: -e, and no pipefail.
+        ["bash", "-e", "-c", script], env=full_env, cwd=cwd, text=True, capture_output=True
     )
 
 
@@ -154,13 +156,20 @@ class CheckInputsTest(unittest.TestCase):
             "DOCKERFILE": "",
             "DISPLAY_MODE": "embedded",
             "BUILD_ARGS": "",
+            "CELL": "",
+            "AWS_ACCOUNT": "",
+            "CELL_REGION": "",
+            "GITHUB_EVENT_NAME": "push",
+            "GITHUB_REF": "refs/heads/main",
             **overrides,
         }
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "output"
             output.touch()
             env |= {"RUNNER_TEMP": tmp, "GITHUB_OUTPUT": str(output)}
-            return run_bash(step_script("inputs"), env, ROOT)
+            result = run_bash(step_script("inputs"), env, ROOT)
+            result.outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())  # type: ignore[attr-defined]
+            return result
 
     def test_the_fixture_passes(self) -> None:
         result = self.check(BUILD_ARGS="LICENCE_PUBLISHER=example\n\nOTHER=a=b\n")
@@ -183,6 +192,121 @@ class CheckInputsTest(unittest.TestCase):
                 result = self.check(**overrides)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn(words, result.stdout)
+
+    def test_only_a_push_or_a_run_by_hand_on_main_publishes(self) -> None:
+        cases = {
+            ("push", "refs/heads/main"): "true",
+            ("workflow_dispatch", "refs/heads/main"): "true",
+            ("pull_request", "refs/pull/7/merge"): "false",
+            ("push", "refs/heads/topic"): "false",
+            ("push", "refs/tags/main"): "false",
+            ("workflow_dispatch", "refs/heads/topic"): "false",
+            ("schedule", "refs/heads/main"): "false",
+            ("pull_request_target", "refs/heads/main"): "false",
+        }
+        for (event, ref), publish in cases.items():
+            with self.subTest(event=event, ref=ref):
+                result = self.check(**CELL, GITHUB_EVENT_NAME=event, GITHUB_REF=ref)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.outputs["publish"], publish)  # type: ignore[attr-defined]
+
+    def test_without_a_cell_nothing_is_published(self) -> None:
+        self.assertEqual(self.check().outputs["publish"], "false")  # type: ignore[attr-defined]
+
+    def test_a_cell_named_in_part_or_wrongly_is_refused_on_a_pull_request_too(self) -> None:
+        cases = {
+            "go together": [{"CELL": ""}, {"AWS_ACCOUNT": ""}, {"CELL_REGION": ""}],
+            "is not a cell's name": [{"CELL": "Example-Dev"}, {"CELL": "example/dev"}, {"CELL": "e" * 40}, {"CELL": "a\nb"}],
+            "12 digits": [{"AWS_ACCOUNT": "1234"}, {"AWS_ACCOUNT": "arn:aws:iam"}],
+            "is not an AWS region": [{"CELL_REGION": "europe"}, {"CELL_REGION": "eu-central-1.evil.example"}],
+        }
+        for words, wrongs in cases.items():
+            for wrong in wrongs:
+                with self.subTest(words, **wrong):
+                    result = self.check(**CELL | wrong, GITHUB_EVENT_NAME="pull_request", GITHUB_REF="refs/pull/7/merge")
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn(words, result.stdout)
+
+
+class PublishTest(unittest.TestCase):
+    """The publish job sends the build job's image and no other. skopeo and aws are stand-ins that write down their calls;
+    tests/push_test.py pushes a real image to a real registry."""
+
+    def run_step(self, step_id: str, *, digest: str = "", in_registry: str = "", version: str = "0.1.0",
+                 index: object = None, skopeo_fails: str = "") -> subprocess.CompletedProcess[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            layout, bin_dir = t / "image", t / "bin"
+            (layout / "blobs" / "sha256").mkdir(parents=True)
+            bin_dir.mkdir()
+            image = b'{"manifests": []}'
+            built = "sha256:" + hashlib.sha256(image).hexdigest()
+            (layout / "blobs" / "sha256" / built.split(":")[1]).write_bytes(image)
+            (layout / "index.json").write_text(json.dumps({"manifests": [{"digest": built}]} if index is None else index))
+            (t / "registry").write_bytes(image if not in_registry else in_registry.encode())
+            (bin_dir / "aws").write_text('#!/bin/bash\necho "aws $*" >> "$CALLS"\necho a-password\n')
+            (bin_dir / "skopeo").write_text(
+                '#!/bin/bash\necho "skopeo $*" >> "$CALLS"\n'
+                f'[[ "$1" == "{skopeo_fails}" ]] && {{ echo "denied" >&2; exit 1; }}\n'
+                '[[ "$1 $2" == "login --authfile" ]] && cat > "$3"\n[[ "$1" == inspect ]] && cat "$REGISTRY_HOLDS"\nexit 0\n')
+            for tool in bin_dir.iterdir():
+                tool.chmod(0o755)
+            for name in ("output", "calls"):
+                (t / name).touch()
+            result = run_bash(step_script(step_id, "publish"), {
+                "PATH": f"{bin_dir}:{os.environ['PATH']}", "CALLS": str(t / "calls"), "REGISTRY_HOLDS": str(t / "registry"),
+                "RUNNER_TEMP": tmp, "GITHUB_OUTPUT": str(t / "output"), "GITHUB_RUN_ID": "991", "GITHUB_RUN_ATTEMPT": "2",
+                "LAYOUT": str(layout), "DIGEST": digest or built, "SLUG": "hello", "VERSION": version,
+                "REGISTRY": "123456789012.dkr.ecr.eu-central-1.amazonaws.com", "AWS_REGION": "eu-central-1",
+            }, t)
+            result.calls = (t / "calls").read_text()  # type: ignore[attr-defined]
+            result.outputs = (t / "output").read_text()  # type: ignore[attr-defined]
+            result.left_behind = (t / "registry-auth.json").exists()  # type: ignore[attr-defined]
+            return result
+
+    def test_the_built_image_passes(self) -> None:
+        result = self.run_step("image")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_another_image_is_refused(self) -> None:
+        other = "sha256:" + "0" * 64
+        for case in ({"digest": other}, {"index": {"manifests": []}}, {"digest": "latest"},
+                     {"index": {"manifests": [{"digest": other}, {"digest": other}]}}):
+            with self.subTest(**case):
+                result = self.run_step("image", **case)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("not the image the build job made", result.stdout)
+
+    def test_the_push_keeps_the_digest_and_names_the_run(self) -> None:
+        result = self.run_step("push")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertRegex(result.calls, r"skopeo copy .*--all .*--preserve-digests ")  # type: ignore[attr-defined]
+        self.assertIn("docker://123456789012.dkr.ecr.eu-central-1.amazonaws.com/proto-app-hello:0.1.0-991-2\n", result.calls)  # type: ignore[attr-defined]
+        self.assertEqual(result.outputs, "tag=0.1.0-991-2\n")  # type: ignore[attr-defined]
+        self.assertNotIn("a-password", result.calls + result.stdout + result.stderr)  # type: ignore[attr-defined]
+        self.assertFalse(result.left_behind)  # type: ignore[attr-defined]
+
+    def test_a_registry_that_holds_something_else_fails_the_run(self) -> None:
+        result = self.run_step("push", in_registry="something else")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("the registry holds", result.stdout)
+        self.assertEqual(result.outputs, "")  # type: ignore[attr-defined]
+
+    def test_a_refused_sign_in_or_push_says_so_and_gives_no_tag(self) -> None:
+        for command in ("login", "copy"):
+            with self.subTest(command):
+                result = self.run_step("push", skopeo_fails=command)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("::error::", result.stdout)
+                self.assertEqual(result.outputs, "")  # type: ignore[attr-defined]
+                self.assertFalse(result.left_behind)  # type: ignore[attr-defined]
+
+    def test_a_long_version_is_refused_before_the_push(self) -> None:
+        # A registry tag has at most 128 characters.
+        result = self.run_step("push", version="1.0.0-" + "a" * 120)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("too long", result.stdout)
+        self.assertEqual(result.calls, "")  # type: ignore[attr-defined]
 
 
 class ReadImageTest(unittest.TestCase):
@@ -252,13 +376,32 @@ class WorkflowShapeTest(unittest.TestCase):
                 with self.subTest(job=job_id, step=step.get("name")):
                     self.assertNotIn("${{", step.get("run", ""))
 
-    def test_no_job_may_ask_for_a_token(self) -> None:
-        # This version signs in to nothing: no job gets id-token, and no job may write.
+    def test_only_the_publish_job_may_ask_for_a_token(self) -> None:
         text = yaml.safe_load(WORKFLOW.read_text())
         self.assertEqual(text["permissions"], {"contents": "read"})
         for job_id, job in text["jobs"].items():
             with self.subTest(job=job_id):
-                self.assertEqual(job.get("permissions"), {"contents": "read"})
+                self.assertEqual(job.get("permissions"), {"id-token": "write"} if job_id == "publish" else {"contents": "read"})
+
+    def test_the_publish_job_runs_nothing_of_the_callers(self) -> None:
+        # Whatever runs in this job can ask GitHub for the token: so no checkout, no build and no container, only the
+        # two actions below and our own scripts. It never sees the caller's commands.
+        job = yaml.safe_load(WORKFLOW.read_text())["jobs"]["publish"]
+        self.assertEqual(job["needs"], "build")
+        self.assertEqual(job["if"], "needs.build.outputs.publish == 'true'")
+        self.assertFalse(job.keys() & {"container", "services", "uses", "secrets"})
+        actions = [step["uses"].split("@")[0] for step in job["steps"] if "uses" in step]
+        self.assertEqual(actions, ["actions/download-artifact", "aws-actions/configure-aws-credentials"])
+        for step in job["steps"]:
+            with self.subTest(step=step["name"]):
+                self.assertNotRegex(step.get("run", ""), r"\b(docker(?!://)|podman|buildah|bash -c|eval|source|npm|pip)\b")
+        for name in ("test-command", "build-args", "context", "dockerfile"):
+            self.assertNotIn(f"inputs.{name}", json.dumps(job))
+
+    def test_the_image_is_checked_before_the_sign_in(self) -> None:
+        ids = [step.get("id") for step in yaml.safe_load(WORKFLOW.read_text())["jobs"]["publish"]["steps"]]
+        self.assertLess(ids.index("image"), ids.index("aws"))
+        self.assertLess(ids.index("aws"), ids.index("push"))
 
     def test_the_readme_caller_grants_what_publishing_needs(self) -> None:
         # GitHub lets a called workflow lower the caller's permissions, never raise them. A caller's file without
@@ -266,6 +409,10 @@ class WorkflowShapeTest(unittest.TestCase):
         readme = (ROOT / "README.md").read_text()
         caller = yaml.safe_load(re.search(r"```yaml\n(.*?)```", readme, re.S).group(1))
         self.assertEqual(caller["jobs"]["release"]["permissions"], {"contents": "read", "id-token": "write"})
+        # An account number without quotes loses a leading zero.
+        inputs = yaml.safe_load(WORKFLOW.read_text())[True]["workflow_call"]["inputs"]
+        self.assertLessEqual(caller["jobs"]["release"]["with"].keys(), inputs.keys())
+        self.assertIsInstance(caller["jobs"]["release"]["with"]["aws-account"], str)
 
     def test_every_action_is_pinned_to_a_commit(self) -> None:
         for path in (ROOT / ".github" / "workflows").glob("*.yml"):
