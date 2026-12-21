@@ -1,0 +1,18 @@
+# Rendered by ent-commons (bin/dependabot render keylark-workflows) from dependabot/rules.json and the "dependabot"
+# folders in rulesets/repos.json. Don't edit it here: change ent-commons, render again, and open a PR.
+# The ent-commons drift check fails when this file differs from the render.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directories:
+      - "/"
+    schedule:
+      interval: "monthly"
+      time: "06:00"
+      timezone: "Etc/UTC"
+    groups:
+      github-actions-minor-and-patch:
+        applies-to: version-updates
+        update-types:
+          - "minor"
+          - "patch"
