@@ -144,12 +144,22 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
           MAJOR: ${{ steps.version.outputs.major }}
         run: |
-          # The release makes the exact tag on the commit ci.yml passed on.
-          if ! gh release view "$VERSION" --repo "$REPO" >/dev/null 2>&1; then
+          # The commit a tag is on, by its full name; empty when there is no such tag.
+          at() { gh api "repos/$REPO/git/matching-refs/tags/$1" --jq ".[] | select(.ref == \"refs/tags/$1\") | .object.sha"; }
+          made="$(at "$VERSION")"
+          if [[ -z "$made" ]]; then
+            if gh release view "$VERSION" --repo "$REPO" >/dev/null 2>&1; then
+              echo "::error::a draft release named $VERSION is in the way, and a draft has no tag: delete it and run this again."
+              exit 1
+            fi
+            # The release makes the exact tag.
             gh release create "$VERSION" --repo "$REPO" --target "$COMMIT" --title "$VERSION" \
               --notes-file "$RUNNER_TEMP/notes.md"
+            made="$(at "$VERSION")"
           fi
-          if gh api "repos/$REPO/git/ref/tags/$MAJOR" --silent 2>/dev/null; then
+          # Only a version that is really there moves the major tag.
+          [[ "$made" == "$COMMIT" ]] || { echo "::error::the tag $VERSION isn't on $COMMIT (it is on: ${made:-nothing}), so $MAJOR stays where it is."; exit 1; }
+          if [[ -n "$(at "$MAJOR")" ]]; then
             gh api -X PATCH "repos/$REPO/git/refs/tags/$MAJOR" -f sha="$COMMIT" -F force=true --silent
           else
             gh api -X POST "repos/$REPO/git/refs" -f ref="refs/tags/$MAJOR" -f sha="$COMMIT" --silent

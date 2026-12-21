@@ -184,40 +184,63 @@ class MainHeadStepTest(unittest.TestCase):
 
 
 class ReleaseStepTest(unittest.TestCase):
-    """The step that makes the release and moves the major tag, against a gh that only writes down what it is asked."""
+    """The step that makes the release and moves the major tag, against a gh that keeps its tags in a folder."""
 
-    def run_step(self, *there: str) -> list[str]:
-        """there: what GitHub already has, 'release' and 'major'. Returns the calls that change something."""
+    GH = '''#!/bin/bash
+args="$*"
+case "$args" in
+  "api repos/o/r/git/matching-refs/tags/"*)
+    name="${2##*/}"; for f in "$TAGS/$name"*; do [[ -e "$f" ]] && jq -n --arg r "refs/tags/${f##*/}" --arg s "$(cat "$f")" \'{ref:$r,object:{sha:$s}}\'; done | jq -s . | jq -r "$4"; exit ;;
+  "release view "*) [[ -e "$TAGS/../draft" ]]; exit ;;
+esac
+echo "$args" >> "$CALLS"
+if [[ "$args" == "release create "* && ! -e "$TAGS/../broken" ]]; then echo abc > "$TAGS/$3"; fi
+'''
+
+    def run_step(self, tags: dict[str, str] | None = None, *there: str) -> tuple[int, list[str], str]:
+        """tags: what GitHub has. there: 'draft', a draft release named as the version, or 'broken', a release that
+        makes no tag. Returns the exit code, the calls that change something, and what the step printed."""
         script = next(s["run"] for s in load()["jobs"]["release"]["steps"] if "gh release create" in s.get("run", ""))
         with tempfile.TemporaryDirectory() as name:
             tmp = Path(name)
-            (tmp / "gh").write_text('''#!/bin/bash
-case "$*" in
-  "release view "*) [[ " $THERE " == *" release "* ]]; exit ;;
-  *"git/ref/tags/"*) [[ " $THERE " == *" major "* ]]; exit ;;
-esac
-echo "$*" >> "$CALLS"
-''')
+            (tmp / "tags").mkdir()
+            for tag, sha in (tags or {}).items():
+                (tmp / "tags" / tag).write_text(sha)
+            for f in ("calls", *there):
+                (tmp / f).touch()
+            (tmp / "gh").write_text(self.GH)
             (tmp / "gh").chmod(0o755)
-            (tmp / "calls").touch()
-            env = {"PATH": f"{tmp}:{os.environ['PATH']}", "CALLS": str(tmp / "calls"), "THERE": " ".join(there),
+            env = {"PATH": f"{tmp}:{os.environ['PATH']}", "CALLS": str(tmp / "calls"), "TAGS": str(tmp / "tags"),
                    "GH_TOKEN": "none", "REPO": "o/r", "COMMIT": "abc", "VERSION": "v1.0.0", "MAJOR": "v1",
                    "RUNNER_TEMP": "/notes", "GITHUB_STEP_SUMMARY": str(tmp / "summary")}
-            subprocess.run(["bash", "-e", "-o", "pipefail", "-c", script], env=env, check=True, capture_output=True)
-            return (tmp / "calls").read_text().splitlines()
+            result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", script], env=env, text=True, capture_output=True)
+            return result.returncode, (tmp / "calls").read_text().splitlines(), result.stdout + result.stderr
 
     CREATE = "release create v1.0.0 --repo o/r --target abc --title v1.0.0 --notes-file /notes/notes.md"
+    ADD = "api -X POST repos/o/r/git/refs -f ref=refs/tags/v1 -f sha=abc --silent"
+    MOVE = "api -X PATCH repos/o/r/git/refs/tags/v1 -f sha=abc -F force=true --silent"
 
     def test_the_first_release_makes_both_tags(self):
-        self.assertEqual(self.run_step(), [self.CREATE,
-                                           "api -X POST repos/o/r/git/refs -f ref=refs/tags/v1 -f sha=abc --silent"])
+        self.assertEqual(self.run_step()[:2], (0, [self.CREATE, self.ADD]))
 
     def test_a_later_release_moves_the_major_tag(self):
-        self.assertEqual(self.run_step("major"), [
-            self.CREATE, "api -X PATCH repos/o/r/git/refs/tags/v1 -f sha=abc -F force=true --silent"])
+        self.assertEqual(self.run_step({"v1": "old", "v0.9.0": "old"})[:2], (0, [self.CREATE, self.MOVE]))
 
     def test_a_release_already_made_is_not_made_again(self):
-        self.assertEqual(self.run_step("release"), ["api -X POST repos/o/r/git/refs -f ref=refs/tags/v1 -f sha=abc --silent"])
+        self.assertEqual(self.run_step({"v1.0.0": "abc"})[:2], (0, [self.ADD]))
+
+    def test_another_tag_that_starts_the_same_is_not_it(self):
+        self.assertEqual(self.run_step({"v1.0.0-x": "abc", "v10": "old"})[:2], (0, [self.CREATE, self.ADD]))
+
+    def test_the_major_tag_moves_only_when_the_versions_tag_is_read_back(self):
+        for tags, there, calls, words in (({"v1": "old"}, ("draft",), [], "a draft release named v1.0.0"),
+                                          ({"v1": "old"}, ("broken",), [self.CREATE], "isn't on"),
+                                          ({"v1.0.0": "other", "v1": "old"}, (), [], "isn't on")):
+            with self.subTest(words=words, there=there):
+                code, made, said = self.run_step(tags, *there)
+                self.assertNotEqual(code, 0)
+                self.assertEqual(made, calls, said)
+                self.assertIn(words, said)
 
 
 class ShapeTest(unittest.TestCase):
