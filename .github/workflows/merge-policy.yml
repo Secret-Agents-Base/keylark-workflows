@@ -36,7 +36,7 @@ permissions:
 
 jobs:
   policy:
-    uses: Secret-Agents-Base/ent-commons/.github/workflows/merge-policy.yml@e1420c412280298771ad0fd917f9b4dfa9bb1e15 # ent-commons #765 (keylark-workflows joins the judge's repo list)
+    uses: Secret-Agents-Base/ent-commons/.github/workflows/merge-policy.yml@55f61b2553c50b304936fc7564abdad8cca5938b # ent-commons main, 21 December 2026
     with:
       # Rule 2: ci.yml's job `test`, which passes only when every other job there passed.
       required-checks: test
