@@ -58,7 +58,7 @@ jobs:
           SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           # The top release heading of CHANGELOG.md, and its section as the release notes.
-          python3 - <<'PY'
+          python3 -I - <<'PY'  # -I: never a module from the checkout
           import os, re, subprocess, sys
 
           def fail(msg):

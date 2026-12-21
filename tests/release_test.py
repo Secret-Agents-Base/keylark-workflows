@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -38,8 +39,9 @@ def git(cwd: Path, *args: str) -> str:
 class VersionStepTest(unittest.TestCase):
     """The version step: CHANGELOG.md's top heading, against the tags origin already has."""
 
-    def run_step(self, changelog: str, tags: dict[str, str] | None = None) -> tuple[subprocess.CompletedProcess, dict]:
-        """tags: tag name -> 'head' (this commit) or 'old' (an earlier commit)."""
+    def run_step(self, changelog: str, tags: dict[str, str] | None = None,
+                 planted: dict[str, str] | None = None) -> tuple[subprocess.CompletedProcess, dict]:
+        """tags: tag name -> 'head' (this commit) or 'old' (an earlier commit). planted: more files in the checkout."""
         tmp = Path(tempfile.mkdtemp())
         origin, work = tmp / "origin.git", tmp / "work"
         git(tmp, "init", "-q", "--bare", "-b", "main", str(origin))
@@ -54,6 +56,8 @@ class VersionStepTest(unittest.TestCase):
         for name, at in (tags or {}).items():
             git(work, "tag", name, head if at == "head" else old)
         git(work, "push", "-q", "origin", "main", "--tags")
+        for name, text in (planted or {}).items():
+            (work / name).write_text(text)
         output = tmp / "output"
         output.touch()
         env = {"PATH": os.environ["PATH"], "HOME": str(tmp), "SHA": head,
@@ -89,6 +93,13 @@ class VersionStepTest(unittest.TestCase):
         result, out = self.run_step("## v1.0.0\n\n- the first\n", {"v1.0.0": "head", "v1": "head"})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(out, {"release": "false"})
+
+    def test_no_file_of_the_checkout_is_run(self):
+        # Python looks for a module in the current folder first, unless told not to (-I).
+        planted = {f"{name}.py": "print('PLANTED')\nraise SystemExit(0)\n" for name in ("os", "re", "subprocess", "sys")}
+        result, out = self.run_step("## v1.0.0\n\n- the first\n", planted=planted)
+        self.assertNotIn("PLANTED", result.stdout)
+        self.assertEqual(out, {"release": "true", "version": "v1.0.0", "major": "v1"}, result.stdout + result.stderr)
 
     def test_a_run_that_stopped_before_the_major_tag_moved_is_finished(self):
         for tags in ({"v1.0.0": "head"}, {"v1.0.0": "head", "v1": "old"}):
@@ -184,6 +195,12 @@ class ShapeTest(unittest.TestCase):
         steps = load()["jobs"]["release"]["steps"]
         self.assertEqual(steps[0]["with"]["ref"], "${{ github.event.workflow_run.head_sha }}")
         self.assertIn('[[ "$head" == "$SHA" ]]', steps[1]["run"])
+
+    def test_python_never_looks_in_the_checkout(self):
+        for s in load()["jobs"]["release"]["steps"]:
+            for call in re.findall(r"python3?\b.*", s.get("run", "")):
+                with self.subTest(step=s.get("name")):
+                    self.assertTrue(call.startswith("python3 -I "), call)
 
     def test_no_run_script_holds_an_expression(self):
         for s in load()["jobs"]["release"]["steps"]:
