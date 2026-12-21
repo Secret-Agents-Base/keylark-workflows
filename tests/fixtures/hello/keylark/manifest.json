@@ -1,0 +1,18 @@
+{
+  "manifest_version": 2,
+  "kind": "app",
+  "slug": "hello",
+  "title": "Hello",
+  "summary": "The workflow's own test app: one page that says hello.",
+  "icon": "icon.svg",
+  "owner": "apps@example.com",
+  "version": "0.1.0",
+  "display": "embedded",
+  "permissions": [
+    {
+      "key": "hello:view",
+      "name": "Use the hello app",
+      "description": "Open the hello app."
+    }
+  ]
+}

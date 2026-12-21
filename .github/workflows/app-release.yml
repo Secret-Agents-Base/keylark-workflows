@@ -1,0 +1,334 @@
+# Keylark app release: builds a customer app's image, runs the app's tests, checks its /keylark/manifest.json and
+# records what went into the image (an SBOM and build provenance, attached to the image). A customer's repo calls it
+# from one small file (README.md). This version builds and checks only: it signs in to nothing and pushes nothing.
+# Publishing to the customer's cell arrives in a later v1 release. The caller's file already grants what it needs
+# (id-token: write, README.md): a called workflow can lower the caller's permissions, never raise them.
+#
+# Every input reaches a `run:` step through `env:`, never through a `${{ }}` inside the script.
+name: app-release
+
+on:
+  workflow_call:
+    inputs:
+      slug:
+        description: The app's slug, as its manifest says (2 to 20 of a-z, 0-9 and -, starting with a letter).
+        type: string
+        required: true
+      context:
+        description: The folder to build, relative to the repo's root. It holds the Dockerfile unless `dockerfile` says otherwise.
+        type: string
+        default: "."
+      dockerfile:
+        description: The Dockerfile, relative to the repo's root. Default <context>/Dockerfile.
+        type: string
+        default: ""
+      display:
+        description: How the platform shows the app, embedded or chromeless. The build gets it as APP_DISPLAY, and the manifest must say the same.
+        type: string
+        default: embedded
+      build-args:
+        description: More build arguments, one KEY=VALUE per line. SLUG and APP_DISPLAY are set by the workflow.
+        type: string
+        default: ""
+      test-command:
+        description: The app's tests, run with bash in `context` before the build, in a job that holds no token. It starts from a fresh checkout, so install what the tests need first. Any line that fails fails the run. Empty runs none.
+        type: string
+        default: ""
+    outputs:
+      digest:
+        description: The built image's digest (sha256:<64 hex>), the image index that holds the app and its attestations.
+        value: ${{ jobs.build.outputs.digest }}
+      version:
+        description: The app's version, from its manifest.
+        value: ${{ jobs.build.outputs.version }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test
+    if: inputs.test-command != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the app's tests
+        env:
+          CONTEXT: ${{ inputs.context }}
+          TEST_COMMAND: ${{ inputs.test-command }}
+        run: |
+          cd -- "$CONTEXT"
+          bash -e -o pipefail -c "$TEST_COMMAND"  # any line that fails, or any part of a pipe, fails the tests
+
+  build:
+    name: Build and check
+    needs: test
+    # Runs when the tests passed, or when the caller named none.
+    if: ${{ !cancelled() && (needs.test.result == 'success' || needs.test.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+      version: ${{ steps.check-manifest.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the inputs
+        id: inputs
+        env:
+          SLUG: ${{ inputs.slug }}
+          CONTEXT: ${{ inputs.context }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          DISPLAY_MODE: ${{ inputs.display }}
+          BUILD_ARGS: ${{ inputs.build-args }}
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          [[ "$SLUG" =~ ^[a-z][a-z0-9-]{0,18}[a-z0-9]$ ]] || fail "slug '$SLUG' is not an app slug: 2 to 20 of a-z, 0-9 and -, starting with a letter."
+          [[ "$DISPLAY_MODE" == embedded || "$DISPLAY_MODE" == chromeless ]] || fail "display is embedded or chromeless, not '$DISPLAY_MODE'."
+          safe_path() { [[ "$1" != /* && "$1" != *..* ]]; }
+          safe_path "$CONTEXT" || fail "context must be a folder inside the repo, not '$CONTEXT'."
+          [[ -d "$CONTEXT" ]] || fail "context '$CONTEXT' is not a folder of the repo."
+          dockerfile="${DOCKERFILE:-${CONTEXT%/}/Dockerfile}"
+          safe_path "$dockerfile" || fail "dockerfile must be a file inside the repo, not '$dockerfile'."
+          [[ -f "$dockerfile" ]] || fail "no Dockerfile at '$dockerfile'."
+          args_file="$RUNNER_TEMP/build-args"
+          : > "$args_file"
+          while IFS= read -r line; do
+            [[ -z "${line//[[:space:]]/}" ]] && continue
+            [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || fail "build-args takes KEY=VALUE lines; this one is not: '${line%%=*}='."
+            key="${line%%=*}"
+            [[ "$key" != SLUG && "$key" != APP_DISPLAY ]] || fail "build-args may not set $key: the workflow sets it from slug and display."
+            printf '%s\n' "$line" >> "$args_file"
+          done <<< "$BUILD_ARGS"
+          {
+            echo "dockerfile=$dockerfile"
+            echo "args-file=$args_file"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build the image
+        id: build
+        env:
+          SLUG: ${{ inputs.slug }}
+          CONTEXT: ${{ inputs.context }}
+          DISPLAY_MODE: ${{ inputs.display }}
+          DOCKERFILE: ${{ steps.inputs.outputs.dockerfile }}
+          ARGS_FILE: ${{ steps.inputs.outputs.args-file }}
+          SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          # A builder of its own: the default docker driver cannot attach an SBOM or provenance.
+          # The builder and the SBOM scanner are pinned by digest, so a release here is what changes them.
+          docker buildx create --name keylark-release --driver docker-container \
+            --driver-opt "image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c" \
+            --use >/dev/null
+          args=(--build-arg "SLUG=$SLUG" --build-arg "APP_DISPLAY=$DISPLAY_MODE")
+          while IFS= read -r line; do args+=(--build-arg "$line"); done < "$ARGS_FILE"
+          out="$RUNNER_TEMP/image"
+          docker buildx build \
+            --platform linux/amd64 \
+            --file "$DOCKERFILE" \
+            "${args[@]}" \
+            --label "org.opencontainers.image.source=$SOURCE_URL" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --provenance=mode=max \
+            --sbom=generator=docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430 \
+            --metadata-file "$RUNNER_TEMP/build-metadata.json" \
+            --output "type=oci,dest=$out,tar=false" \
+            "$CONTEXT"
+          digest="$(jq -r '."containerimage.digest" // empty' "$RUNNER_TEMP/build-metadata.json")"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::the build gave no image digest."; exit 1; }
+          {
+            echo "digest=$digest"
+            echo "layout=$out"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Read the image's manifest, SBOM and provenance
+        id: read-image
+        env:
+          LAYOUT: ${{ steps.build.outputs.layout }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          OUT: ${{ runner.temp }}/release
+        run: |
+          mkdir -p "$OUT"
+          python3 - <<'PY'
+          import gzip, io, json, os, sys, tarfile
+
+          layout, out, digest = os.environ["LAYOUT"], os.environ["OUT"], os.environ["DIGEST"]
+
+          def blob(d):
+              algo, hexd = d.split(":", 1)
+              with open(os.path.join(layout, "blobs", algo, hexd), "rb") as f:
+                  return f.read()
+
+          def fail(msg):
+              print(f"::error::{msg}")
+              sys.exit(1)
+
+          index = json.loads(blob(digest))
+          images = [m for m in index.get("manifests", [])
+                    if m.get("annotations", {}).get("vnd.docker.reference.type") != "attestation-manifest"]
+          attestations = [m for m in index.get("manifests", [])
+                          if m.get("annotations", {}).get("vnd.docker.reference.type") == "attestation-manifest"]
+          if len(images) != 1:
+              fail(f"expected one linux/amd64 image in the build, found {len(images)}.")
+
+          # The manifest file, from the topmost layer that has it (a whiteout above it means it was deleted).
+          found = None
+          for layer in reversed(json.loads(blob(images[0]["digest"]))["layers"]):
+              data = blob(layer["digest"])
+              if layer["mediaType"].endswith("gzip"):
+                  data = gzip.decompress(data)
+              with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+                  names = {n.removeprefix("./").lstrip("/"): n for n in tar.getnames()}
+                  if "keylark/manifest.json" in names:
+                      found = tar.extractfile(names["keylark/manifest.json"]).read()
+                      break
+                  if names.keys() & {"keylark/.wh.manifest.json", "keylark/.wh..wh..opq", ".wh.keylark"}:
+                      break
+          if found is None:
+              fail("the image has no /keylark/manifest.json: copy it there in the Dockerfile.")
+          with open(os.path.join(out, "keylark-manifest.json"), "wb") as f:
+              f.write(found)
+
+          # What buildx attached: the SBOM (SPDX) and the build provenance (SLSA), as in-toto statements.
+          kinds = {"https://spdx.dev/Document": "sbom.spdx.json", "https://slsa.dev/provenance": "provenance.json"}
+          kept = []
+          for att in attestations:
+              for layer in json.loads(blob(att["digest"]))["layers"]:
+                  predicate = layer.get("annotations", {}).get("in-toto.io/predicate-type", "")
+                  for prefix, name in kinds.items():
+                      if predicate.startswith(prefix):
+                          with open(os.path.join(out, name), "wb") as f:
+                              f.write(blob(layer["digest"]))
+                          kept.append(name)
+          for name in kinds.values():
+              if name not in kept:
+                  fail(f"the build attached no {name}.")
+          print("read: keylark-manifest.json, " + ", ".join(sorted(kept)))
+          PY
+          echo "dir=$OUT" >> "$GITHUB_OUTPUT"
+
+      - name: Check the app's manifest
+        id: check-manifest
+        env:
+          MANIFEST_FILE: ${{ steps.read-image.outputs.dir }}/keylark-manifest.json
+          SLUG: ${{ inputs.slug }}
+          DISPLAY_MODE: ${{ inputs.display }}
+        # The platform's app register checks the whole manifest when the app is installed. This catches the common
+        # mistakes here, before anything is published.
+        run: |
+          python3 - <<'PY'
+          import json, os, re, sys
+
+          errors = []
+          try:
+              with open(os.environ["MANIFEST_FILE"], encoding="utf-8") as f:
+                  m = json.load(f)
+          except (OSError, ValueError) as e:
+              print(f"::error::/keylark/manifest.json is not readable JSON: {e}")
+              sys.exit(1)
+          if not isinstance(m, dict):
+              print("::error::/keylark/manifest.json is not a JSON object.")
+              sys.exit(1)
+
+          slug, display = os.environ["SLUG"], os.environ["DISPLAY_MODE"]
+          required = ["manifest_version", "kind", "slug", "title", "summary", "icon", "owner", "version", "permissions"]
+          for key in required:
+              if key not in m:
+                  errors.append(f"it has no {key}.")
+          # v2 says who publishes the app: a customer's own app has no licence entry; Keylark's apps keep theirs.
+          mv = m.get("manifest_version")
+          if mv not in (0, 1, 2, None):
+              errors.append(f"manifest_version is {mv!r}; this workflow knows 0, 1 and 2.")
+          if mv in (0, 1):
+              if "licence" not in m:
+                  errors.append("it has no licence.")
+              if "publisher" in m:
+                  errors.append(f"publisher needs manifest_version 2, not {mv}.")
+          if mv == 2:
+              # No publisher means the customer's own app.
+              publisher = m.get("publisher", "customer")
+              if publisher not in ("customer", "keylark"):
+                  errors.append(f"publisher is {publisher!r}; it is 'customer' or 'keylark', or left out for a customer's app.")
+              elif publisher == "keylark" and "licence" not in m:
+                  errors.append("it has no licence: Keylark's apps name the licence entry they need.")
+              elif publisher == "customer" and "licence" in m:
+                  errors.append("a customer's own app has no licence: remove it.")
+          # The register's schemas allow no other fields: v1 is v0 plus display, v2 is v1 plus publisher.
+          allowed = set(required) | {"licence"} | {1: {"display"}, 2: {"display", "publisher"}}.get(mv, set())
+          for key in sorted(set(m) - allowed):
+              errors.append(f"{key} is not a field of manifest_version {mv}.")
+          if "kind" in m and m["kind"] != "app":
+              errors.append(f"kind is {m['kind']!r}, not 'app'.")
+          if "slug" in m and m["slug"] != slug:
+              errors.append(f"slug is {m['slug']!r}, but the workflow was called with slug {slug!r}.")
+          # The register keeps these for the apps in Keylark's catalogue, on every manifest version.
+          if m.get("publisher", "customer") != "keylark":
+              if re.match(r"keylark(-|$)", str(m.get("slug", ""))):
+                  errors.append(f"slug {m['slug']!r} is kept for Keylark's own apps (keylark, and keylark-...): choose another.")
+              # A v2 customer's app has no licence at all, refused above.
+              if mv in (0, 1) and str(m.get("licence", "")).startswith("keylark.app."):
+                  errors.append(f"licence {m['licence']!r} is a Keylark app's licence: name your own app's, <publisher>.app.{slug}.")
+          if m.get("display", "embedded") != display:
+              errors.append(f"display is {m.get('display', 'embedded')!r}, but the workflow was called with display {display!r}.")
+          version = m.get("version", "")
+          if "version" in m and not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?", str(version)):
+              errors.append(f"version {version!r} is not a semantic version such as 1.4.0.")
+          if "licence" in m and not re.fullmatch(r"[a-z][a-z0-9._-]*", str(m["licence"])):
+              errors.append(f"licence {m['licence']!r} is not a licence key such as <publisher>.app.{slug}.")
+          perms = m.get("permissions", [])
+          if not isinstance(perms, list):
+              errors.append("permissions is not a list.")
+              perms = []
+          seen = set()
+          for p in perms:
+              key = p.get("key", "") if isinstance(p, dict) else ""
+              if not key.startswith(f"{slug}:"):
+                  errors.append(f"permission {key!r} is outside the app's own prefix, {slug}:.")
+              if key in seen:
+                  errors.append(f"permission {key!r} is declared twice.")
+              seen.add(key)
+
+          if errors:
+              for e in errors:
+                  print(f"::error title=/keylark/manifest.json::{e}")
+              sys.exit(1)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"version={version}\n")
+          print(f"/keylark/manifest.json: {slug} {version} {display}, {len(perms)} permission(s)")
+          PY
+
+      - name: Keep the SBOM, provenance and manifest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: app-release-${{ inputs.slug }}
+          path: ${{ steps.read-image.outputs.dir }}
+          if-no-files-found: error
+
+      - name: Write the run summary
+        env:
+          SLUG: ${{ inputs.slug }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          VERSION: ${{ steps.check-manifest.outputs.version }}
+          DISPLAY_MODE: ${{ inputs.display }}
+        run: |
+          {
+            echo "### ${SLUG} ${VERSION}"
+            echo
+            echo "| | |"
+            echo "|--|--|"
+            echo "| Image digest | \`${DIGEST}\` |"
+            echo "| Display | ${DISPLAY_MODE} |"
+            echo "| Commit | \`${GITHUB_SHA}\` |"
+            echo "| Published | no: this version of app-release builds and checks only |"
+            echo
+            echo "The SBOM, the build provenance and the app's manifest are in the run's artifact \`app-release-${SLUG}\`."
+          } >> "$GITHUB_STEP_SUMMARY"
