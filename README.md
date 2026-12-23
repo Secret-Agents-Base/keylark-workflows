@@ -65,6 +65,7 @@ never do, and the job that pushes runs none of your code. There is no key to sto
 | `display` | `embedded` | `embedded` or `chromeless`. Your manifest must say the same. |
 | `build-args` | none | More build arguments, one `KEY=VALUE` per line. |
 | `test-command` | none | Your tests, run with bash in `context`. |
+| `node-version` | the runner's own | The Node version your tests run on, in quotes, such as `"22"`. Give the one your image uses. v1.0.0 does not have this input; every later release does. |
 | `cell` | none | The cell to publish to, as Keylark named it. Give it with the next two, or leave all three out. |
 | `aws-account` | none | The cell's AWS account number, in quotes. |
 | `aws-region` | none | The cell's AWS region. |

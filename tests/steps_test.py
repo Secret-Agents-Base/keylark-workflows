@@ -62,6 +62,18 @@ class TestCommandTest(unittest.TestCase):
         result = self.run_tests("echo one\necho two | cat")
         self.assertEqual((result.returncode, result.stdout), (0, "one\ntwo\n"))
 
+    def test_node_is_set_up_before_the_tests_only_when_the_caller_names_a_version(self) -> None:
+        workflow = yaml.safe_load(WORKFLOW.read_text())
+        given = workflow[True]["workflow_call"]["inputs"]["node-version"]
+        self.assertEqual((given["type"], given["default"], given.get("required", False)), ("string", "", False))
+        steps = workflow["jobs"]["test"]["steps"]
+        uses = [step.get("uses", "").split("@")[0] for step in steps]
+        self.assertEqual(uses, ["actions/checkout", "actions/setup-node", ""])  # "": the caller's tests, last
+        node = steps[1]
+        self.assertEqual(node["if"], "inputs.node-version != ''")
+        # No cache: what one run's tests wrote never reaches another run.
+        self.assertEqual(node["with"], {"node-version": "${{ inputs.node-version }}", "package-manager-cache": False})
+
 
 class CheckManifestTest(unittest.TestCase):
     def check(self, manifest: object, slug: str = "hello", display: str = "embedded") -> subprocess.CompletedProcess[str]:

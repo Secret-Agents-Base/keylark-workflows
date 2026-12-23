@@ -2,6 +2,10 @@
 
 Every release of these workflows, newest first. `@v1` points at the newest `v1.x.y`.
 
+## Unreleased
+
+- A new input, `node-version`, chooses the Node version your tests run on. Give the one your image uses. Without it, your tests run on the runner's own Node, as before.
+
 ## v1.0.0
 
 The first release. It has one workflow for you to call, `app-release`, which builds, checks and publishes a Keylark app from your own repository. The [README](https://github.com/Secret-Agents-Base/keylark-workflows/blob/v1.0.0/README.md) shows the one small file you add.
