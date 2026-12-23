@@ -53,7 +53,10 @@ jobs:
     with:
       slug: hello
       context: tests/fixtures/hello
-      test-command: ./test.sh
+      node-version: "22.12.0"  # an exact version, so the runner's own Node can't pass for it
+      test-command: |
+        ./test.sh
+        [[ "$(node --version)" == v22.12.0 ]]
 
   push:
     runs-on: ubuntu-latest

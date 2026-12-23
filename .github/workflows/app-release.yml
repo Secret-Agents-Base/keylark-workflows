@@ -41,6 +41,10 @@ on:
         description: The app's tests, run with bash in `context` before the build, in a job that holds no token. It starts from a fresh checkout, so install what the tests need first. Any line that fails fails the run. Empty runs none.
         type: string
         default: ""
+      node-version:
+        description: The Node version test-command runs on, in quotes, such as "22" or "22.12.0". Give the one your image uses. Empty leaves the runner's own Node, which GitHub changes from time to time.
+        type: string
+        default: ""
       cell:
         description: The cell to publish to, as Keylark named it (such as example-dev), with aws-account and aws-region. Empty builds and checks only.
         type: string
@@ -79,6 +83,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Set up Node
+        if: inputs.node-version != ''
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node-version }}
+          package-manager-cache: false  # what one run's tests wrote never reaches another run
       - name: Run the app's tests
         env:
           CONTEXT: ${{ inputs.context }}
