@@ -16,6 +16,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:           # lets you publish and deploy by hand, from the Actions tab
 jobs:
   release:
     permissions:
@@ -32,12 +33,13 @@ jobs:
       aws-region: eu-central-1
 ```
 
-A pull request builds and checks your app. A merge to `main` also puts the image in your cell's registry. Rolling the
-app out arrives in a later `v1` release; until then, Keylark puts the new version on your cell.
+A pull request builds and checks your app. A merge to `main` that changes your app also puts the image in your cell's
+registry and asks the cell to run it.
 
 Keep both `permissions` lines. GitHub lets our workflow use only what your file grants, and doesn't start the run
-without `id-token: write`. Only the job that pushes the image gets it. The jobs that run your tests and your Dockerfile
-never do, and the job that pushes runs none of your code. There is no key to store.
+without `id-token: write`. Only the job that pushes the image and the job that asks the cell to run it get it. The jobs
+that run your tests and your Dockerfile never do, and the two with the token run none of your code. There is no key to
+store.
 
 ### What it does
 
@@ -53,7 +55,34 @@ never do, and the job that pushes runs none of your code. There is no key to sto
 5. On `main`, for a push or a run you start by hand: signs in to your cell's AWS account with the run's own
    short-lived token, and pushes that same image to your app's registry, `proto-app-<slug>`. It then reads the image
    back and compares the digest.
-6. Writes the image digest, the app's version and the registry tag into the run summary.
+6. Asks your cell to run that image, waits up to 15 minutes, and shows how it went (below).
+7. Writes the image digest, the app's version and the registry tag into the run summary.
+
+### Which merges publish your app
+
+A merge publishes an app when it changes a file in the app's `context`, its Dockerfile, or your workflow file. Any other
+merge only builds and checks it, so the running app isn't restarted for nothing. With several apps in one repository,
+give each a folder of its own as `context`: then each one is published on its own. When `context` is the whole
+repository, every merge counts, one that changes only the README too.
+
+- To publish anyway, such as for a new value of a variable your `build-args` use, start the workflow by hand on `main`.
+- If a run ends red or is cancelled, re-run it or start one by hand. A later merge that leaves the app alone doesn't
+  publish it for you.
+
+### How a deploy ends
+
+| The run says | What it means | The run is |
+|--|--|--|
+| Live | The new version runs and answers its health check. | green |
+| Overtaken | A newer run of this app came in, and that version goes live instead. | green |
+| Still starting | No result after 15 minutes. The cell goes on by itself. | green, with a warning |
+| Published, not deployed | Your cell has no deploy step for this repository yet. Keylark puts the version on your cell. | green |
+| Put back | The new version didn't start or didn't answer its health check. The one from before still runs. | red |
+| Refused | A check failed. The message says which, and what to do. | red |
+| Paused, or busy | Keylark has switched deploys off for now, or was deploying the cell. Re-run the job later. | red |
+| No answer | The call to the cell failed. The version may still go live, so look at the app before you re-run the job. | red |
+
+To go back to an older version, revert the change and merge. An older run started again is refused.
 
 ### Inputs
 

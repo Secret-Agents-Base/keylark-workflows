@@ -364,6 +364,209 @@ class PublishTest(unittest.TestCase):
         self.assertEqual(result.calls, "")  # type: ignore[attr-defined]
 
 
+class ChangedTest(unittest.TestCase):
+    """A push publishes an app only when a file it is built from changed. The repository is a real one; `gh` is a stand-in
+    that answers GitHub's question (which object is at this commit and path) from that repository."""
+
+    CALLER = ".github/workflows/release.yml"
+
+    def decide(self, change: str | None, *, context: str = "one", dockerfile: str = "", event: str = "push",
+               before: str | None = None, publish: str = "true", gh: str = "") -> dict[str, str]:
+        """change: the file the push changed; None changes nothing in the tree."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, bin_dir = Path(tmp) / "repo", Path(tmp) / "bin"
+            bin_dir.mkdir()
+            for name in ("Dockerfile", "one/Dockerfile", "one/src/app.js", "two/Dockerfile", "docker/One", "README.md", self.CALLER):
+                (repo / name).parent.mkdir(parents=True, exist_ok=True)
+                (repo / name).write_text(name)
+
+            def git(*args: str) -> str:
+                return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
+                                       "-C", str(repo), *args], check=True, text=True, capture_output=True).stdout.strip()
+
+            git("init", "-q", "-b", "main")
+            git("add", ".")
+            git("commit", "-qm", "before")
+            was = git("rev-parse", "HEAD")
+            if change is not None:
+                (repo / change).write_text("changed")
+            git("add", ".")
+            git("commit", "-qm", "after", "--allow-empty")
+            (bin_dir / "gh").write_text(gh or '#!/bin/bash\nfor a in "$@"; do [[ "$a" == at=* ]] && at="${a#at=}"; done\n'
+                                        'git rev-parse --verify --quiet "$at" || true\n')
+            (bin_dir / "gh").chmod(0o755)
+            (Path(tmp) / "output").touch()
+            result = run_bash(step_script("changed"), {
+                "PATH": f"{bin_dir}:{os.environ['PATH']}", "GITHUB_OUTPUT": str(Path(tmp) / "output"),
+                "PUBLISH": publish, "CONTEXT": context, "DOCKERFILE": dockerfile or f"{context.rstrip('/')}/Dockerfile",
+                "BEFORE": was if before is None else before, "GITHUB_EVENT_NAME": event, "GITHUB_REPOSITORY": "acme/apps",
+                "GITHUB_WORKFLOW_REF": f"acme/apps/{self.CALLER}@refs/heads/main", "GH_TOKEN": "x",
+            }, repo)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return dict(line.split("=", 1) for line in (Path(tmp) / "output").read_text().splitlines())
+
+    def test_a_push_that_leaves_the_app_alone_publishes_nothing_of_it(self) -> None:
+        for case in ({"change": "README.md"}, {"change": "two/Dockerfile"}, {"change": None},
+                     {"change": "README.md", "context": "./one/"}, {"change": None, "context": "."}):
+            with self.subTest(**case):
+                self.assertEqual(self.decide(**case), {"publish": "false", "unchanged": "true"})
+
+    def test_a_push_that_changes_what_it_is_built_from_publishes_it(self) -> None:
+        for case in ({"change": "one/src/app.js"}, {"change": "one/new"}, {"change": self.CALLER},
+                     {"change": "docker/One", "dockerfile": "docker/One"}, {"change": "README.md", "context": "."}):
+            with self.subTest(**case):
+                self.assertEqual(self.decide(**case), {"publish": "true", "unchanged": "false"})
+
+    def test_a_run_by_hand_and_any_doubt_publish_it(self) -> None:
+        for case in ({"event": "workflow_dispatch"}, {"before": ""}, {"before": "0" * 40}, {"before": "1" * 40},
+                     {"gh": "#!/bin/bash\nexit 1\n"}, {"gh": "#!/bin/bash\nexit 0\n"}):
+            with self.subTest(**case):
+                self.assertEqual(self.decide("README.md", **case), {"publish": "true", "unchanged": "false"})
+
+    def test_it_never_turns_publishing_on(self) -> None:
+        self.assertEqual(self.decide("one/src/app.js", publish="false"), {"publish": "false", "unchanged": "false"})
+
+
+class DeployTest(unittest.TestCase):
+    """The deploy job asks the cell's deploy step and shows its answer. curl and aws are stand-ins: each call to aws takes the
+    next reply, and the last one stays."""
+
+    DIGEST = "sha256:" + "a" * 64
+    ROLLING = {"answer": "rolling", "deployment": "ecs-svc/1"}
+    UNKNOWN = {"answer": "refused", "check": "unknown_run", "message": "This run hasn't asked."}
+    ERROR = "FunctionError"
+    NO_FUNCTION = "An error occurred (ResourceNotFoundException) when calling the Invoke operation: Function not found: arn:x"
+    NOT_AUTHORIZED = ("An error occurred (AccessDeniedException) when calling the Invoke operation: User: arn:aws:sts::1:x is "
+                      "not authorized to perform: lambda:InvokeFunction on resource: arn:x ")
+    NO_RIGHT = NOT_AUTHORIZED + "because no identity-based policy allows the lambda:InvokeFunction action"
+
+    def deploy(self, *replies: object, limit: str = "900", token: str = '{"value": "a-token"}') -> subprocess.CompletedProcess[str]:
+        """A dict is the step's answer, ERROR its own failure, any other text what the AWS CLI says as it fails."""
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            (t / "bin").mkdir()
+            for i, reply in enumerate(replies):
+                (t / f"reply-{i}").write_text(reply if isinstance(reply, str) else json.dumps(reply))
+            stand_ins = {
+                "curl": 'echo "curl $*" >> "$CALLS"\ncat "$TOKEN_ANSWER"\n',
+                "sleep": 'echo "sleep $1" >> "$CALLS"\n',
+                "aws": 'n="$(grep -c ^aws "$CALLS")"\necho "aws $*" >> "$CALLS"\n'
+                       'while [[ ! -e "$REPLIES/reply-$n" ]]; do n=$((n - 1)); done\n'
+                       'while [[ $# -gt 0 ]]; do [[ "$1" == --payload ]] && jq -c . "${2#file://}" >> "$ASKED"; last="$1"; shift; done\n'
+                       'if [[ "$(head -c 1 "$REPLIES/reply-$n")" == "{" ]]; then cp "$REPLIES/reply-$n" "$last"; echo None\n'
+                       'elif grep -qx FunctionError "$REPLIES/reply-$n"; then echo \'{"errorMessage": "inside"}\' > "$last"; echo Unhandled\n'
+                       'else cat "$REPLIES/reply-$n" >&2; exit 254; fi\n',
+            }
+            for name, script in stand_ins.items():
+                (t / "bin" / name).write_text("#!/bin/bash\n" + script)
+                (t / "bin" / name).chmod(0o755)
+            for name in ("calls", "asked", "summary"):
+                (t / name).touch()
+            (t / "token").write_text(token)
+            result = run_bash(step_script("deploy", "deploy"), {
+                "PATH": f"{t / 'bin'}:{os.environ['PATH']}", "CALLS": str(t / "calls"), "ASKED": str(t / "asked"),
+                "REPLIES": tmp, "TOKEN_ANSWER": str(t / "token"), "RUNNER_TEMP": tmp, "GITHUB_STEP_SUMMARY": str(t / "summary"),
+                "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "ask-token", "ACTIONS_ID_TOKEN_REQUEST_URL": "https://token.example/?v=1",
+                "GITHUB_SHA": "c" * 40, "GITHUB_REPOSITORY_ID": "42", "CELL": "example-dev", "SLUG": "hello", "VERSION": "0.1.0",
+                "DIGEST": self.DIGEST, "AWS_REGION": "eu-central-1", "LIMIT": limit,
+            }, t)
+            result.calls = (t / "calls").read_text()  # type: ignore[attr-defined]
+            result.asked = [json.loads(line) for line in (t / "asked").read_text().splitlines()]  # type: ignore[attr-defined]
+            result.actions = [a["action"] for a in result.asked]  # type: ignore[attr-defined]
+            result.summary = (t / "summary").read_text()  # type: ignore[attr-defined]
+            result.left_behind = [f.name for f in t.glob("deploy-*.json")]  # type: ignore[attr-defined]
+            return result
+
+    def ends(self, result: subprocess.CompletedProcess[str], kind: str, words: str) -> None:
+        self.assertEqual(result.returncode == 0, kind != "error", result.stdout + result.stderr)
+        last = result.stdout.splitlines()[-1]
+        self.assertTrue(last.startswith(f"::{kind} title="), last)
+        self.assertIn(words, last)
+        self.assertIn(words, result.summary)  # type: ignore[attr-defined]
+
+    def test_a_version_goes_live(self) -> None:
+        result = self.deploy(self.ROLLING, self.ROLLING, {"answer": "live", "url": "https://hello.example.dev"})
+        self.ends(result, "notice", "Open it at https://hello.example.dev")
+        self.ends(self.deploy({"answer": "live"}), "notice", "is live on example-dev")
+        self.assertEqual(result.asked, [  # type: ignore[attr-defined]
+            {"action": "deploy", "slug": "hello", "digest": self.DIGEST, "token": "a-token"},
+            {"action": "status", "slug": "hello", "token": "a-token"}, {"action": "status", "slug": "hello", "token": "a-token"}])
+
+    def test_each_call_has_a_token_of_its_own_for_this_cell_only(self) -> None:
+        result = self.deploy(self.ROLLING, {"answer": "live"})
+        calls = result.calls.splitlines()  # type: ignore[attr-defined]
+        self.assertEqual([c.split()[0] for c in calls], ["curl", "aws", "sleep", "curl", "aws"])
+        self.assertIn("audience=keylark-app-deploy:example-dev ", calls[0])
+        self.assertIn("--function-name proto-app-deploy-example-dev ", calls[1])
+
+    def test_the_token_is_never_shown_and_nothing_is_left_behind(self) -> None:
+        result = self.deploy(self.ROLLING, self.ERROR, {"answer": "live"})
+        shown = [line for line in (result.stdout + result.stderr).splitlines() if not line.startswith("::add-mask::")]
+        self.assertNotIn("a-token", "\n".join(shown) + result.calls + result.summary)  # type: ignore[attr-defined]
+        self.assertEqual(result.left_behind, [])  # type: ignore[attr-defined]
+        self.assertLess(result.stdout.index("::add-mask::a-token"), result.stdout.index("deploy: "))
+
+    def test_what_did_not_go_live_ends_red_with_its_reason(self) -> None:
+        for answer, words in (({"answer": "put_back"}, "version from before still runs"), ({"answer": "paused"}, "paused"),
+                              ({"answer": "refused", "check": "platform", "message": "The manifest\nis too new."}, "The manifest is too new."),
+                              ({"answer": "new_word"}, "new_word"), ({}, "doesn't know")):
+            with self.subTest(answer=answer):
+                result = self.deploy(answer)
+                self.ends(result, "error", words)
+                self.assertEqual(result.actions, ["deploy"])  # type: ignore[attr-defined]
+
+    def test_an_overtaken_version_is_no_failure(self) -> None:
+        self.ends(self.deploy(self.ROLLING, {"answer": "overtaken"}), "notice", "overtaken")
+
+    def test_a_busy_cell_is_asked_again(self) -> None:
+        result = self.deploy({"answer": "busy"}, {"answer": "busy"}, {"answer": "live"})
+        self.ends(result, "notice", "is live")
+        self.assertEqual(result.actions, ["deploy"] * 3)  # type: ignore[attr-defined]
+
+    def test_after_an_error_it_asks_how_it_went_before_it_asks_again(self) -> None:
+        # A blind second `deploy` would start a version again that was put back meanwhile.
+        for error in (self.ERROR, "Read timeout on endpoint URL"):
+            with self.subTest(error=error):
+                result = self.deploy(error, {"answer": "put_back"})
+                self.ends(result, "error", "put back")
+                self.assertEqual(result.actions, ["deploy", "status"])  # type: ignore[attr-defined]
+                again = self.deploy(error, self.UNKNOWN, self.ROLLING, error, {"answer": "live"})
+                self.ends(again, "notice", "is live")
+                self.assertEqual(again.actions, ["deploy", "status", "deploy", "status", "status"])  # type: ignore[attr-defined]
+
+    def test_a_roll_the_cell_was_never_told_of_is_asked_for_again(self) -> None:
+        result = self.deploy(self.ERROR, {"answer": "rolling"}, {"answer": "live"})
+        self.assertEqual(result.actions, ["deploy", "status", "deploy"])  # type: ignore[attr-defined]
+
+    def test_after_the_limit_it_says_what_it_knows(self) -> None:
+        for reply, kind, words in ((self.ROLLING, "warning", "still starting"), ({"answer": "busy"}, "error", "was busy"),
+                                   (self.ERROR, "error", "gave no answer"), (self.UNKNOWN, "error", "no request from this run")):
+            with self.subTest(reply=reply):
+                self.ends(self.deploy(reply, limit="0"), kind, words)
+        self.assertNotIn("inside", self.deploy(self.ERROR, limit="0").stdout)
+
+    def test_no_token_from_github_is_said(self) -> None:
+        for token in ("", "{}", '{"value": ""}', "no json"):
+            with self.subTest(token=token):
+                result = self.deploy({"answer": "live"}, limit="0", token=token)
+                self.ends(result, "error", "GitHub gave no token")
+                self.assertEqual(result.asked, [])  # type: ignore[attr-defined]
+
+    def test_a_cell_without_the_step_ends_green_and_says_so(self) -> None:
+        for said in (self.NO_FUNCTION, self.NO_RIGHT):
+            with self.subTest(said=said):
+                result = self.deploy(said)
+                self.ends(result, "notice", "is published, not deployed")
+                self.assertEqual(result.actions, ["deploy"])  # type: ignore[attr-defined]
+
+    def test_any_other_refusal_by_aws_is_red(self) -> None:
+        for why in ("with an explicit deny in a service control policy",
+                    "because no service control policy allows the lambda:InvokeFunction action",
+                    "because no identity-based policy allows the kms:Decrypt action", ""):
+            with self.subTest(why=why):
+                self.ends(self.deploy(self.NOT_AUTHORIZED + why), "error", "AWS refused the call")
+
+
 class ReadImageTest(unittest.TestCase):
     """The manifest comes from the topmost layer that has it, and a layer above can delete it."""
 
@@ -458,12 +661,12 @@ class WhichJobsRunTest(unittest.TestCase):
     """The jobs' own conditions, worked out as GitHub does: a job whose condition names no status function runs only when
     every job before it, all the way back, succeeded. A skipped one counts as not succeeded."""
 
-    def results(self, tests: str, wants: str = "true") -> dict[str, str]:
+    def results(self, tests: str, wants: str = "true", push: str = "success") -> dict[str, str]:
         """tests: 'success', 'failure', or 'none' when the caller names no tests. wants: the build's `publish` output."""
         jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
         done: dict[str, str] = {}
         before: dict[str, set[str]] = {}
-        for job_id in ("test", "build", "publish"):
+        for job_id in ("test", "build", "publish", "deploy"):
             needs = jobs[job_id].get("needs", [])
             needs = [needs] if isinstance(needs, str) else needs
             before[job_id] = set(needs).union(*(before[n] for n in needs))
@@ -479,21 +682,25 @@ class WhichJobsRunTest(unittest.TestCase):
             says = eval(text, {"__builtins__": {}}, {"success": lambda: succeeded, "always": lambda: True,  # noqa: S307
                                                      "cancelled": lambda: False, "failure": lambda: "failure" in done.values()})
             runs = bool(says) and (bool(named) or succeeded)
-            done[job_id] = "skipped" if not runs else tests if job_id == "test" else "success"
+            done[job_id] = "skipped" if not runs else tests if job_id == "test" else push if job_id == "publish" else "success"
         return done
 
     def test_an_app_is_published_when_its_tests_passed_or_it_names_none(self) -> None:
-        self.assertEqual(self.results("success"), {"test": "success", "build": "success", "publish": "success"})
-        self.assertEqual(self.results("none"), {"test": "skipped", "build": "success", "publish": "success"})
+        self.assertEqual(self.results("success"), {"test": "success", "build": "success", "publish": "success", "deploy": "success"})
+        self.assertEqual(self.results("none"), {"test": "skipped", "build": "success", "publish": "success", "deploy": "success"})
 
     def test_nothing_is_published_when_the_tests_failed_or_nothing_is_to_be(self) -> None:
-        self.assertEqual(self.results("failure"), {"test": "failure", "build": "skipped", "publish": "skipped"})
-        self.assertEqual(self.results("none", wants="false")["publish"], "skipped")
+        self.assertEqual(self.results("failure"), {"test": "failure", "build": "skipped", "publish": "skipped", "deploy": "skipped"})
+        nothing = self.results("none", wants="false")
+        self.assertEqual((nothing["publish"], nothing["deploy"]), ("skipped", "skipped"))
+
+    def test_nothing_is_deployed_when_the_push_failed(self) -> None:
+        self.assertEqual(self.results("success", push="failure")["deploy"], "skipped")
 
     def test_only_the_job_that_pushed_says_published(self) -> None:
         for job_id, job in yaml.safe_load(WORKFLOW.read_text())["jobs"].items():
             for step in job["steps"]:
-                if "GITHUB_STEP_SUMMARY" in step.get("run", "") and job_id != "publish":
+                if "GITHUB_STEP_SUMMARY" in step.get("run", "") and job_id not in ("publish", "deploy"):  # deploy runs only after a push
                     self.assertNotRegex(step["run"], r"Published|is in .*registry")
         steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["publish"]["steps"]
         self.assertIn("GITHUB_STEP_SUMMARY", steps[-1]["run"])
@@ -510,27 +717,35 @@ class WorkflowShapeTest(unittest.TestCase):
                 with self.subTest(job=job_id, step=step.get("name")):
                     self.assertNotIn("${{", step.get("run", ""))
 
-    def test_only_the_publish_job_may_ask_for_a_token(self) -> None:
+    def test_only_the_publish_and_deploy_jobs_may_ask_for_a_token(self) -> None:
         text = yaml.safe_load(WORKFLOW.read_text())
         self.assertEqual(text["permissions"], {"contents": "read"})
         for job_id, job in text["jobs"].items():
             with self.subTest(job=job_id):
-                self.assertEqual(job.get("permissions"), {"id-token": "write"} if job_id == "publish" else {"contents": "read"})
+                self.assertEqual(job.get("permissions"), {"id-token": "write"} if job_id in ("publish", "deploy") else {"contents": "read"})
 
-    def test_the_publish_job_runs_nothing_of_the_callers(self) -> None:
-        # Whatever runs in this job can ask GitHub for the token: so no checkout, no build and no container, only the
-        # two actions below and our own scripts. It never sees the caller's commands.
-        job = yaml.safe_load(WORKFLOW.read_text())["jobs"]["publish"]
-        self.assertEqual(job["needs"], "build")
-        self.assertIn("needs.build.outputs.publish == 'true'", job["if"])
-        self.assertFalse(job.keys() & {"container", "services", "uses", "secrets"})
-        actions = [step["uses"].split("@")[0] for step in job["steps"] if "uses" in step]
-        self.assertEqual(actions, ["actions/download-artifact", "aws-actions/configure-aws-credentials"])
-        for step in job["steps"]:
-            with self.subTest(step=step["name"]):
-                self.assertNotRegex(step.get("run", ""), r"\b(docker(?!://)|podman|buildah|bash -c|eval|source|npm|pip)\b")
-        for name in ("test-command", "build-args", "context", "dockerfile"):
-            self.assertNotIn(f"inputs.{name}", json.dumps(job))
+    def test_the_jobs_with_a_token_run_nothing_of_the_callers(self) -> None:
+        # Whatever runs in these jobs can ask GitHub for the token: so no checkout, no build and no container, only the
+        # actions below and our own scripts. They never see the caller's commands.
+        jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+        self.assertEqual(jobs["publish"]["needs"], "build")
+        self.assertIn("needs.build.outputs.publish == 'true'", jobs["publish"]["if"])
+        for job_id, uses in (("publish", ["actions/download-artifact", "aws-actions/configure-aws-credentials"]),
+                             ("deploy", ["aws-actions/configure-aws-credentials"])):
+            job = jobs[job_id]
+            self.assertFalse(job.keys() & {"container", "services", "uses", "secrets"})
+            self.assertEqual([step["uses"].split("@")[0] for step in job["steps"] if "uses" in step], uses)
+            for step in job["steps"]:
+                with self.subTest(job=job_id, step=step["name"]):
+                    self.assertNotRegex(step.get("run", ""), r"\b(docker(?!://)|podman|buildah|bash -c|eval|source|npm|pip)\b")
+            for name in ("test-command", "build-args", "context", "dockerfile"):
+                self.assertNotIn(f"inputs.{name}", json.dumps(job))
+
+    def test_the_deploy_job_outlasts_its_own_limit(self) -> None:
+        # The step's last call may start just before the limit and take the 330 seconds the CLI waits.
+        job = yaml.safe_load(WORKFLOW.read_text())["jobs"]["deploy"]
+        limit = next(int(step["env"]["LIMIT"]) for step in job["steps"] if step.get("id") == "deploy")
+        self.assertGreater(job["timeout-minutes"] * 60, limit + 330 + 120)
 
     def test_the_image_is_checked_before_the_sign_in(self) -> None:
         ids = [step.get("id") for step in yaml.safe_load(WORKFLOW.read_text())["jobs"]["publish"]["steps"]]

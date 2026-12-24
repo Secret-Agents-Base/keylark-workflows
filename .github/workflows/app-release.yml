@@ -1,13 +1,16 @@
 # Keylark app release: builds a customer app's image, runs the app's tests, checks its /keylark/manifest.json and
 # records what went into the image (an SBOM and build provenance, attached to the image). When the caller names its cell,
-# a run on main then puts the image in the cell's registry. A customer's repo calls it from one small file (README.md).
-# Rolling the app out arrives in a later v1 release.
+# a run on main then puts the image in the cell's registry and asks the cell to run it. A customer's repo calls it from
+# one small file (README.md).
 #   test      the caller's tests, with no token.
 #   build     the caller's Dockerfile, with no token. It checks the image and hands it on as the run's artifact.
-#   publish   the one job that may sign in (id-token: write), with GitHub's short-lived token and no stored key. It runs
-#             none of the caller's code: no checkout, no build, no container. It pushes exactly the build job's image.
+#   publish   signs in (id-token: write) with GitHub's short-lived token and no stored key, and pushes exactly the build
+#             job's image.
+#   deploy    signs in the same way, asks the cell's deploy step to run that image, and shows how it went.
+# Only the last two may sign in, and they run none of the caller's code: no checkout, no build, no container.
 # The cell's publish role is what limits a push: it trusts one repository, by its numeric id, on main, through this file at
-# a v1 tag, and only for the apps Keylark listed. The checks here give a clear message sooner; they are not the protection.
+# a v1 tag, and only for the apps Keylark listed. The deploy step checks each request again by itself. The checks here give
+# a clear message sooner; they are not the protection.
 # The caller's file grants id-token: write (README.md): a called workflow can lower the caller's permissions, never raise
 # them, and GitHub refuses to start a run whose caller grants less than a job here asks for.
 #
@@ -109,7 +112,7 @@ jobs:
     outputs:
       digest: ${{ steps.build.outputs.digest }}
       version: ${{ steps.check-manifest.outputs.version }}
-      publish: ${{ steps.inputs.outputs.publish }}
+      publish: ${{ steps.changed.outputs.publish }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -162,6 +165,44 @@ jobs:
             echo "dockerfile=$dockerfile"
             echo "args-file=$args_file"
           } >> "$GITHUB_OUTPUT"
+
+      # A merge that changes none of the files an app is built from publishes nothing of it, so the app isn't restarted for
+      # nothing. Those files are its folder and its Dockerfile; the caller's own file counts too, for the inputs in it. Git's
+      # ids say whether they are the same as before the push. In any doubt the app is published. A run started by hand
+      # always publishes. This step has the read-only token, and runs before anything of the caller's does.
+      - name: See whether the app changed
+        id: changed
+        env:
+          PUBLISH: ${{ steps.inputs.outputs.publish }}
+          CONTEXT: ${{ inputs.context }}
+          DOCKERFILE: ${{ steps.inputs.outputs.dockerfile }}
+          BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          unchanged=false
+          if [[ "$PUBLISH" == true && "$GITHUB_EVENT_NAME" == push && "$BEFORE" =~ ^[0-9a-f]{40}$ ]]; then
+            caller="${GITHUB_WORKFLOW_REF%%@*}"
+            unchanged=true
+            for path in "$CONTEXT" "$DOCKERFILE" "${caller#"$GITHUB_REPOSITORY"/}"; do
+              path="$(python3 -I -c 'import posixpath, sys; p = posixpath.normpath(sys.argv[1]); print("" if p == "." else p)' "$path")"
+              now="$(git rev-parse --verify --quiet "HEAD:$path")" || now=""
+              # shellcheck disable=SC2016  # the $ names are the query's own
+              was="$(gh api graphql -f owner="${GITHUB_REPOSITORY%%/*}" -f name="${GITHUB_REPOSITORY#*/}" -f at="$BEFORE:$path" \
+                -f query='query($owner: String!, $name: String!, $at: String!) {
+                  repository(owner: $owner, name: $name) { object(expression: $at) { oid } } }' \
+                --jq '.data.repository.object.oid // ""')" || was=""
+              if [[ -z "$now" || "$now" != "$was" ]]; then
+                echo "changed, or not known: ${path:-the whole repository}"
+                unchanged=false
+                break
+              fi
+            done
+          fi
+          if [[ "$unchanged" == true ]]; then
+            PUBLISH=false
+            echo "::notice::This push changed no file ${CONTEXT} is built from, so the app is checked and not published. To publish it anyway, start this workflow by hand on main."
+          fi
+          { echo "publish=$PUBLISH"; echo "unchanged=$unchanged"; } >> "$GITHUB_OUTPUT"
 
       - name: Build the image
         id: build
@@ -373,7 +414,7 @@ jobs:
 
       # The publish job pushes these files as they are, so nothing is built twice. Layers are compressed already.
       - name: Hand the image to the publish job
-        if: steps.inputs.outputs.publish == 'true'
+        if: steps.changed.outputs.publish == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: app-release-image-${{ inputs.slug }}
@@ -385,13 +426,15 @@ jobs:
       - name: Write the run summary
         env:
           CELL: ${{ inputs.cell }}
-          PUBLISH: ${{ steps.inputs.outputs.publish }}
+          PUBLISH: ${{ steps.changed.outputs.publish }}
+          UNCHANGED: ${{ steps.changed.outputs.unchanged }}
           SLUG: ${{ inputs.slug }}
           DIGEST: ${{ steps.build.outputs.digest }}
           VERSION: ${{ steps.check-manifest.outputs.version }}
           DISPLAY_MODE: ${{ inputs.display }}
         run: |
           if [[ "$PUBLISH" == true ]]; then next="to ${CELL}'s registry, by this run's Publish job, which says so when it is done"
+          elif [[ "$UNCHANGED" == true ]]; then next="nothing: this push changed no file the app is built from"
           elif [[ -n "$CELL" ]]; then next="nothing: only a push to main, or a run started by hand on main, goes to the registry"
           else next="nothing: the caller names no cell"; fi
           {
@@ -414,8 +457,8 @@ jobs:
     if: ${{ !cancelled() && needs.build.result == 'success' && needs.build.outputs.publish == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    # The only job here that may ask GitHub for a token, and it may do nothing else. Never add a step that runs the
-    # caller's code, or an action that isn't needed for the push: any step here could ask for the token.
+    # This job and `deploy` may ask GitHub for a token, and may do nothing else. Never add a step that runs the caller's
+    # code, or an action that isn't needed: any step here could ask for the token.
     permissions:
       id-token: write
     outputs:
@@ -502,5 +545,114 @@ jobs:
             echo "| Tag | \`${TAG}\` |"
             echo "| Image digest | \`${DIGEST}\` |"
             echo
-            echo "The app is not rolled out yet: this version of app-release stops here, and Keylark puts the digest on the cell."
+            echo "This run's Deploy job asks the cell to run it, and says how that went."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    name: Deploy
+    needs: [build, publish]
+    # Apart from `publish`, so "Re-run failed jobs" asks again for the image that is already in the registry.
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30  # longer than LIMIT and one last call, so the step below always ends by itself
+    permissions:
+      id-token: write  # as in `publish`: no step here may run the caller's code
+    steps:
+      - name: Sign in to the cell's AWS account
+        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: arn:aws:iam::${{ inputs.aws-account }}:role/proto-GitHubPublish-${{ inputs.cell }}-${{ github.repository_id }}
+          role-session-name: app-release-${{ github.run_id }}
+          aws-region: ${{ inputs.aws-region }}
+
+      # The step answers live, rolling, put_back, overtaken, paused, busy or refused. It finishes by itself, also when this
+      # run is cancelled. After an error nobody knows whether the request got through, and asking again for a version that was
+      # put back would start it again. So `status` comes first, and `deploy` again only when the step has no such request.
+      - name: Ask the cell to run the image
+        id: deploy
+        env:
+          CELL: ${{ inputs.cell }}
+          SLUG: ${{ inputs.slug }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+          VERSION: ${{ needs.build.outputs.version }}
+          AWS_REGION: ${{ inputs.aws-region }}
+          AWS_MAX_ATTEMPTS: "1"  # the loop below asks again, each time with a fresh token
+          LIMIT: "900"  # how many seconds to go on asking
+        run: |
+          set -o pipefail
+          request="$RUNNER_TEMP/deploy-request.json" reply="$RUNNER_TEMP/deploy-reply.json"
+          trap 'rm -f "$request" "$reply"' EXIT
+
+          # One call. Sets `answer`, with `message`, `check`, `deployment` and `url` as the step gave them, each on one line.
+          # `error`: there was no answer. `no_step`: AWS says this cell has no deploy step for this repository, by its
+          # function that doesn't exist, or its publish role without the right to call one. Keylark gives both together.
+          # The step's own refusal is an answer, so it can't be taken for that.
+          ask() {
+            local token said
+            answer=error message="" check="" deployment="" url=""
+            token="$(curl -fsS --max-time 30 -G --data-urlencode "audience=keylark-app-deploy:${CELL}" \
+              -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "$ACTIONS_ID_TOKEN_REQUEST_URL" \
+              | jq -er '.value | select(length > 0)')" || { message="GitHub gave no token."; return; }
+            echo "::add-mask::$token"
+            ACTION="$1" TOKEN="$token" jq -n '{action: env.ACTION, slug: env.SLUG, token: env.TOKEN}
+              + (if env.ACTION == "deploy" then {digest: env.DIGEST} else {} end)' > "$request"
+            # The function has 5 minutes. When it fails, the CLI still ends well, and FunctionError isn't "None".
+            if ! said="$(aws lambda invoke --function-name "proto-app-deploy-${CELL}" --region "$AWS_REGION" \
+              --cli-binary-format raw-in-base64-out --payload "file://$request" --cli-read-timeout 330 \
+              --query FunctionError --output text "$reply" 2>&1)"; then
+              case "$said" in
+                *"(ResourceNotFoundException)"* | *"(AccessDeniedException)"*"no identity-based policy allows the lambda:InvokeFunction action"*) answer=no_step ;;
+                *"(AccessDeniedException)"*) answer=denied ;;
+                *) message="The call to the cell failed." ;;
+              esac
+              return
+            fi
+            [[ "$said" == None ]] || { message="The cell's deploy step had an error of its own. Keylark's log has it."; return; }
+            field() { jq -r --arg name "$1" '.[$name] // "" | tostring | gsub("[\r\n]+"; " ")' "$reply" || true; }
+            answer="$(field answer)" message="$(field message)" check="$(field check)" deployment="$(field deployment)" url="$(field url)"
+          }
+
+          action=deploy
+          while true; do
+            ask "$action"
+            echo "$(date -u +%T) ${action}: ${answer:-nothing}${check:+, ${check}}${message:+: ${message}}"
+            pause=10
+            case "$answer" in
+              error) action=status ;;
+              busy) pause=30 ;;  # Keylark deploys the cell itself: the same question again
+              rolling) if [[ -n "$deployment" ]]; then action=status; else action=deploy; fi ;;
+              refused)
+                [[ "$check" == unknown_run ]] || break
+                answer=error message="The cell has no request from this run." action=deploy ;;
+              *) break ;;
+            esac
+            (( SECONDS < LIMIT )) || break
+            sleep "$pause"
+          done
+
+          app="${SLUG} ${VERSION}" kind=error
+          case "$answer" in
+            live) kind=notice title="${app} is live on ${CELL}" text="It runs and answers its health check.${url:+ Open it at ${url}}" ;;
+            overtaken) kind=notice title="${app} was overtaken" text="A newer run of this app came in, and that version goes live instead." ;;
+            rolling) kind=warning title="${app} is still starting on ${CELL}" text="There is no result yet. The cell goes on by itself: it puts the version live when it is healthy, and keeps the old one if it never is. Look at the app in a few minutes." ;;
+            put_back) title="${app} was put back" text="The new version didn't start, or didn't answer its health check. The version from before still runs. Look at the app's own log, and merge a fix." ;;
+            refused) title="${CELL} refused ${app}" text="${message:-The cell gave no reason.} Nothing changed on the cell." ;;
+            paused) title="App deploys are paused on ${CELL}" text="Keylark has switched them off for now. Nothing changed on the cell. Re-run this job when they are on again." ;;
+            busy) title="${CELL} was busy" text="Keylark was deploying the cell all this time. Nothing changed for this app. Re-run this job later." ;;
+            no_step) kind=notice title="${app} is published, not deployed" text="${CELL} has no deploy step for this repository yet. The image is in its registry, and Keylark puts it on the cell." ;;
+            denied) title="AWS refused the call to ${CELL}" text="Nothing changed on the cell. Tell Keylark, with this repository's id (${GITHUB_REPOSITORY_ID})." ;;
+            error) title="${CELL} gave no answer" text="${message} Look at the app: this version may still go live. If it doesn't, re-run this job, and tell Keylark if that fails too." ;;
+            *) title="${CELL} gave an answer this workflow doesn't know" text="It said '${answer//[^a-z_]/}'. Tell Keylark." ;;
+          esac
+          echo "::${kind} title=${title}::${text}"
+          {
+            echo "### ${title}"
+            echo
+            echo "$text"
+            echo
+            echo "| | |"
+            echo "|--|--|"
+            echo "| Commit | \`${GITHUB_SHA}\` |"
+            echo "| Image digest | \`${DIGEST}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          [[ "$kind" != error ]]
