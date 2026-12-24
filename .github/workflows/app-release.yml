@@ -167,9 +167,10 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       # A merge that changes none of the files an app is built from publishes nothing of it, so the app isn't restarted for
-      # nothing. Those files are its folder and its Dockerfile; the caller's own file counts too, for the inputs in it. Git's
-      # ids say whether they are the same as before the push. In any doubt the app is published. A run started by hand
-      # always publishes. This step has the read-only token, and runs before anything of the caller's does.
+      # nothing. Those files are its folder, its Dockerfile and the Dockerfile's own ignore file, which may be absent; the
+      # caller's own file counts too, for the inputs in it. Git's ids say whether they are the same as before the push. A
+      # link's id is only its target's name, so a link counts as changed. In any doubt the app is published. A run started
+      # by hand always publishes. This step has the read-only token, and runs before anything of the caller's does.
       - name: See whether the app changed
         id: changed
         env:
@@ -183,15 +184,15 @@ jobs:
           if [[ "$PUBLISH" == true && "$GITHUB_EVENT_NAME" == push && "$BEFORE" =~ ^[0-9a-f]{40}$ ]]; then
             caller="${GITHUB_WORKFLOW_REF%%@*}"
             unchanged=true
-            for path in "$CONTEXT" "$DOCKERFILE" "${caller#"$GITHUB_REPOSITORY"/}"; do
+            for path in "$CONTEXT" "$DOCKERFILE" "${caller#"$GITHUB_REPOSITORY"/}" "$DOCKERFILE.dockerignore"; do
               path="$(python3 -I -c 'import posixpath, sys; p = posixpath.normpath(sys.argv[1]); print("" if p == "." else p)' "$path")"
-              now="$(git rev-parse --verify --quiet "HEAD:$path")" || now=""
+              now="$(git rev-parse --verify --quiet "HEAD:$path")" || now=none
               # shellcheck disable=SC2016  # the $ names are the query's own
               was="$(gh api graphql -f owner="${GITHUB_REPOSITORY%%/*}" -f name="${GITHUB_REPOSITORY#*/}" -f at="$BEFORE:$path" \
                 -f query='query($owner: String!, $name: String!, $at: String!) {
                   repository(owner: $owner, name: $name) { object(expression: $at) { oid } } }' \
-                --jq '.data.repository.object.oid // ""')" || was=""
-              if [[ -z "$now" || "$now" != "$was" ]]; then
+                --jq '.data.repository.object.oid // "none"')" || was=""
+              if [[ -L "$path" || "$now" != "$was" || ( "$now" == none && "$path" != *.dockerignore ) ]]; then
                 echo "changed, or not known: ${path:-the whole repository}"
                 unchanged=false
                 break
@@ -634,7 +635,7 @@ jobs:
           case "$answer" in
             live) kind=notice title="${app} is live on ${CELL}" text="It runs and answers its health check.${url:+ Open it at ${url}}" ;;
             overtaken) kind=notice title="${app} was overtaken" text="A newer run of this app came in, and that version goes live instead." ;;
-            rolling) kind=warning title="${app} is still starting on ${CELL}" text="There is no result yet. The cell goes on by itself: it puts the version live when it is healthy, and keeps the old one if it never is. Look at the app in a few minutes." ;;
+            rolling) kind=warning title="${app} is still starting on ${CELL}" text="There is no result yet. The cell goes on by itself: it puts the version live when it is healthy, and keeps the old one if it never is. Look at the app in a few minutes. If it still shows the old version, start this workflow by hand on main." ;;
             put_back) title="${app} was put back" text="The new version didn't start, or didn't answer its health check. The version from before still runs. Look at the app's own log, and merge a fix." ;;
             refused) title="${CELL} refused ${app}" text="${message:-The cell gave no reason.} Nothing changed on the cell." ;;
             paused) title="App deploys are paused on ${CELL}" text="Keylark has switched them off for now. Nothing changed on the cell. Re-run this job when they are on again." ;;

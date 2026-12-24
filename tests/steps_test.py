@@ -369,16 +369,26 @@ class ChangedTest(unittest.TestCase):
     that answers GitHub's question (which object is at this commit and path) from that repository."""
 
     CALLER = ".github/workflows/release.yml"
+    GH = """#!/bin/bash
+while (( $# )); do case "$1" in at=*) at="${1#at=}" ;; --jq) query="$2"; shift ;; esac; shift; done
+if oid="$(git rev-parse --verify --quiet "$at")"; then object="{\\"oid\\": \\"$oid\\"}"; else object=null; fi
+jq -nr "{data: {repository: {object: $object}}} | $query"
+"""
 
     def decide(self, change: str | None, *, context: str = "one", dockerfile: str = "", event: str = "push",
-               before: str | None = None, publish: str = "true", gh: str = "") -> dict[str, str]:
-        """change: the file the push changed; None changes nothing in the tree."""
+               before: str | None = None, publish: str = "true", gh: str = GH, remove: bool = False,
+               links: dict[str, str] | None = None) -> dict[str, str]:
+        """change: the file the push changed, or removed; None changes nothing in the tree. links: each link and its target."""
         with tempfile.TemporaryDirectory() as tmp:
             repo, bin_dir = Path(tmp) / "repo", Path(tmp) / "bin"
             bin_dir.mkdir()
-            for name in ("Dockerfile", "one/Dockerfile", "one/src/app.js", "two/Dockerfile", "docker/One", "README.md", self.CALLER):
+            for name in ("Dockerfile", "one/Dockerfile", "one/src/app.js", "two/Dockerfile", "docker/One", "docker/Two",
+                         "docker/Two.dockerignore", "README.md", self.CALLER):
                 (repo / name).parent.mkdir(parents=True, exist_ok=True)
                 (repo / name).write_text(name)
+            for name, target in (links or {}).items():
+                (repo / name).unlink(missing_ok=True)
+                (repo / name).symlink_to(target)
 
             def git(*args: str) -> str:
                 return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
@@ -388,12 +398,13 @@ class ChangedTest(unittest.TestCase):
             git("add", ".")
             git("commit", "-qm", "before")
             was = git("rev-parse", "HEAD")
-            if change is not None:
+            if change is not None and remove:
+                (repo / change).unlink()
+            elif change is not None:
                 (repo / change).write_text("changed")
             git("add", ".")
             git("commit", "-qm", "after", "--allow-empty")
-            (bin_dir / "gh").write_text(gh or '#!/bin/bash\nfor a in "$@"; do [[ "$a" == at=* ]] && at="${a#at=}"; done\n'
-                                        'git rev-parse --verify --quiet "$at" || true\n')
+            (bin_dir / "gh").write_text(gh)
             (bin_dir / "gh").chmod(0o755)
             (Path(tmp) / "output").touch()
             result = run_bash(step_script("changed"), {
@@ -407,7 +418,9 @@ class ChangedTest(unittest.TestCase):
 
     def test_a_push_that_leaves_the_app_alone_publishes_nothing_of_it(self) -> None:
         for case in ({"change": "README.md"}, {"change": "two/Dockerfile"}, {"change": None},
-                     {"change": "README.md", "context": "./one/"}, {"change": None, "context": "."}):
+                     {"change": "README.md", "context": "./one/"}, {"change": None, "context": "."},
+                     {"change": "README.md", "dockerfile": "docker/One"}, {"change": "README.md", "dockerfile": "docker/Two"},
+                     {"change": "docker/Two.dockerignore", "dockerfile": "docker/One"}):
             with self.subTest(**case):
                 self.assertEqual(self.decide(**case), {"publish": "false", "unchanged": "true"})
 
@@ -417,9 +430,30 @@ class ChangedTest(unittest.TestCase):
             with self.subTest(**case):
                 self.assertEqual(self.decide(**case), {"publish": "true", "unchanged": "false"})
 
+    def test_the_dockerfiles_own_ignore_file_counts(self) -> None:
+        # BuildKit reads <Dockerfile>.dockerignore, beside the Dockerfile, before the context's own.
+        for case in ({"change": "docker/One.dockerignore", "dockerfile": "docker/One"},
+                     {"change": "docker/Two.dockerignore", "dockerfile": "docker/Two"},
+                     {"change": "docker/Two.dockerignore", "dockerfile": "docker/Two", "remove": True}):
+            with self.subTest(**case):
+                self.assertEqual(self.decide(**case), {"publish": "true", "unchanged": "false"})
+
+    def test_a_link_is_never_taken_as_unchanged(self) -> None:
+        # Git's id of a link is the id of its target's name: it stays the same when the target changes.
+        for case in ({"change": "docker/One", "links": {"one/Dockerfile": "../docker/One"}},
+                     {"change": "one/src/app.js", "links": {"app": "one"}, "context": "app", "dockerfile": "docker/One"},
+                     {"change": "docker/One", "links": {"other": "docker"}, "dockerfile": "other/One"},
+                     {"change": "docker/Two.dockerignore", "links": {"docker/One.dockerignore": "Two.dockerignore"},
+                      "dockerfile": "docker/One"}):
+            with self.subTest(**case):
+                self.assertEqual(self.decide(**case), {"publish": "true", "unchanged": "false"})
+
     def test_a_run_by_hand_and_any_doubt_publish_it(self) -> None:
         for case in ({"event": "workflow_dispatch"}, {"before": ""}, {"before": "0" * 40}, {"before": "1" * 40},
-                     {"gh": "#!/bin/bash\nexit 1\n"}, {"gh": "#!/bin/bash\nexit 0\n"}):
+                     {"gh": "#!/bin/bash\nexit 1\n"}, {"gh": "#!/bin/bash\nexit 0\n"},
+                     # GitHub answers for every path but the ignore file, which isn't there: no answer is not "absent".
+                     *({"gh": self.GH.replace("if oid=", f'[[ "$at" == *.dockerignore ]] && exit {code}\nif oid=', 1)}
+                       for code in (0, 1))):
             with self.subTest(**case):
                 self.assertEqual(self.decide("README.md", **case), {"publish": "true", "unchanged": "false"})
 
