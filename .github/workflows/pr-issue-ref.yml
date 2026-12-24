@@ -1,0 +1,20 @@
+name: pr-issue-ref
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+permissions:
+  contents: read
+jobs:
+  issue-ref:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const body = String(pr.body ?? "");
+            const exempt = pr.user.type === "Bot" || /^(?:train\/|b\/main-into-queue|rel\/\d+\.\d+\.\d+$)/.test(pr.head.ref);
+            const names = /\b(?:fix(?:e[sd])?|close[sd]?|resolve[sd]?|refs?):?[ \t]+(?:[\w.-]+\/[\w.-]+)?#\d+/i.test(body);
+            const noIssue = /^[ \t]*no-issue:[ \t]*\S/im.test(body);
+            if (!exempt && !names && !noIssue) core.setFailed("The body needs a line `Fixes #N` (closes it on merge), `Refs #N`, or `no-issue: <reason>`.");
