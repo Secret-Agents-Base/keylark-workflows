@@ -68,6 +68,8 @@ repository, every merge counts, one that changes only the README too.
 - To publish anyway, such as for a new value of a variable your `build-args` use, start the workflow by hand on `main`.
 - If a run ends red or is cancelled, re-run it or start one by hand. A later merge that leaves the app alone doesn't
   publish it for you.
+- Don't put a `concurrency` group on the job that calls `app-release`, or on its workflow. GitHub can then cancel a waiting
+  run, and the change in it is never published. Two merges close together are safe without one: the newest version wins.
 
 ### How a deploy ends
 
