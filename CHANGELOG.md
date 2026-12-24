@@ -5,7 +5,7 @@ Every release of these workflows, newest first. `@v1` points at the newest `v1.x
 ## Unreleased
 
 - **A merge to `main` now puts your app live.** After the push, a new job, Deploy, asks your cell to run the image, waits up to 15 minutes and shows how it went. If you call `@v1` with a cell, this starts with your next merge that changes the app, with no change to your file. A version that doesn't get healthy is put back by the cell. If your cell has no deploy step yet, the run says so and ends green, and Keylark puts the version on your cell as before. To publish without deploying, stay on `@v1.0.0`.
-- **A merge that changes none of an app's files no longer publishes it.** What counts is the app's `context` folder, its Dockerfile, the Dockerfile's own ignore file and your workflow file. When the folder or the Dockerfile is a symbolic link, every merge publishes. Add `workflow_dispatch:` to your file's `on:` to publish by hand.
+- **A merge that changes none of an app's files no longer publishes it.** What counts is the app's `context` folder, its Dockerfile, the Dockerfile's own ignore file and the files in `.github/workflows`. When the folder or the Dockerfile is a symbolic link, every merge publishes. Add `workflow_dispatch:` to your file's `on:` to publish by hand.
 - A new input, `node-version`, chooses the Node version your tests run on. Give the one your image uses. Without it, your tests run on the runner's own Node, as before.
 
 ## v1.0.0

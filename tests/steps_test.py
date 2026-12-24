@@ -368,7 +368,7 @@ class ChangedTest(unittest.TestCase):
     """A push publishes an app only when a file it is built from changed. The repository is a real one; `gh` is a stand-in
     that answers GitHub's question (which object is at this commit and path) from that repository."""
 
-    CALLER = ".github/workflows/release.yml"
+    CALLER, SECOND = ".github/workflows/release.yml", ".github/workflows/shared.yml"
     GH = """#!/bin/bash
 while (( $# )); do case "$1" in at=*) at="${1#at=}" ;; --jq) query="$2"; shift ;; esac; shift; done
 if oid="$(git rev-parse --verify --quiet "$at")"; then object="{\\"oid\\": \\"$oid\\"}"; else object=null; fi
@@ -383,7 +383,7 @@ jq -nr "{data: {repository: {object: $object}}} | $query"
             repo, bin_dir = Path(tmp) / "repo", Path(tmp) / "bin"
             bin_dir.mkdir()
             for name in ("Dockerfile", "one/Dockerfile", "one/src/app.js", "two/Dockerfile", "docker/One", "docker/Two",
-                         "docker/Two.dockerignore", "README.md", self.CALLER):
+                         "docker/Two.dockerignore", "README.md", self.CALLER, self.SECOND):
                 (repo / name).parent.mkdir(parents=True, exist_ok=True)
                 (repo / name).write_text(name)
             for name, target in (links or {}).items():
@@ -411,7 +411,7 @@ jq -nr "{data: {repository: {object: $object}}} | $query"
                 "PATH": f"{bin_dir}:{os.environ['PATH']}", "GITHUB_OUTPUT": str(Path(tmp) / "output"),
                 "PUBLISH": publish, "CONTEXT": context, "DOCKERFILE": dockerfile or f"{context.rstrip('/')}/Dockerfile",
                 "BEFORE": was if before is None else before, "GITHUB_EVENT_NAME": event, "GITHUB_REPOSITORY": "acme/apps",
-                "GITHUB_WORKFLOW_REF": f"acme/apps/{self.CALLER}@refs/heads/main", "GH_TOKEN": "x",
+                "GH_TOKEN": "x",
             }, repo)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             return dict(line.split("=", 1) for line in (Path(tmp) / "output").read_text().splitlines())
@@ -426,6 +426,7 @@ jq -nr "{data: {repository: {object: $object}}} | $query"
 
     def test_a_push_that_changes_what_it_is_built_from_publishes_it(self) -> None:
         for case in ({"change": "one/src/app.js"}, {"change": "one/new"}, {"change": self.CALLER},
+                     {"change": self.SECOND},  # the caller may call app-release through another file of its own
                      {"change": "docker/One", "dockerfile": "docker/One"}, {"change": "README.md", "context": "."}):
             with self.subTest(**case):
                 self.assertEqual(self.decide(**case), {"publish": "true", "unchanged": "false"})

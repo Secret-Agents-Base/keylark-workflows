@@ -167,10 +167,11 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       # A merge that changes none of the files an app is built from publishes nothing of it, so the app isn't restarted for
-      # nothing. Those files are its folder, its Dockerfile and the Dockerfile's own ignore file, which may be absent; the
-      # caller's own file counts too, for the inputs in it. Git's ids say whether they are the same as before the push. A
-      # link's id is only its target's name, so a link counts as changed. In any doubt the app is published. A run started
-      # by hand always publishes. This step has the read-only token, and runs before anything of the caller's does.
+      # nothing. Those files are its folder, its Dockerfile and the Dockerfile's own ignore file, which may be absent. The
+      # repository's workflow files count too, for the inputs in them: all of them, because the file that started the run may
+      # call this workflow through another one. Git's ids say whether they are the same as before the push. A link's id is
+      # only its target's name, so a link counts as changed. In any doubt the app is published. A run started by hand always
+      # publishes. This step has the read-only token, and runs before anything of the caller's does.
       - name: See whether the app changed
         id: changed
         env:
@@ -182,9 +183,8 @@ jobs:
         run: |
           unchanged=false
           if [[ "$PUBLISH" == true && "$GITHUB_EVENT_NAME" == push && "$BEFORE" =~ ^[0-9a-f]{40}$ ]]; then
-            caller="${GITHUB_WORKFLOW_REF%%@*}"
             unchanged=true
-            for path in "$CONTEXT" "$DOCKERFILE" "${caller#"$GITHUB_REPOSITORY"/}" "$DOCKERFILE.dockerignore"; do
+            for path in "$CONTEXT" "$DOCKERFILE" .github/workflows "$DOCKERFILE.dockerignore"; do
               path="$(python3 -I -c 'import posixpath, sys; p = posixpath.normpath(sys.argv[1]); print("" if p == "." else p)' "$path")"
               now="$(git rev-parse --verify --quiet "HEAD:$path")" || now=none
               # shellcheck disable=SC2016  # the $ names are the query's own

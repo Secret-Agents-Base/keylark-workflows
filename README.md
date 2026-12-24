@@ -61,12 +61,13 @@ store.
 ### Which merges publish your app
 
 A merge publishes an app when it changes a file in the app's `context`, its Dockerfile, the Dockerfile's own ignore file
-(`<Dockerfile>.dockerignore`), or your workflow file. Any other merge only builds and checks it, so the running app isn't
-restarted for nothing. With several apps in one repository, give each a folder of its own as `context`: then each one is
-published on its own. When `context` is the whole repository, every merge counts, one that changes only the README too.
-When the `context` or the Dockerfile is a symbolic link, every merge counts as well.
+(`<Dockerfile>.dockerignore`), or a file in `.github/workflows`. Any other merge only builds and checks it, so the running
+app isn't restarted for nothing. With several apps in one repository, give each a folder of its own as `context`: then
+each one is published on its own. When `context` is the whole repository, every merge counts, one that changes only the
+README too. When the `context` or the Dockerfile is a symbolic link, every merge counts as well.
 
-- To publish anyway, such as for a new value of a variable your `build-args` use, start the workflow by hand on `main`.
+- Nothing else counts, such as a new value of a variable your `build-args` use, or a file outside `context` that they are
+  made from. To publish then, start the workflow by hand on `main`.
 - If a run ends red or is cancelled, re-run it or start one by hand. A later merge that leaves the app alone doesn't
   publish it for you.
 - If a run ends with "still starting", look at the app a few minutes later. If it still shows the old version, start the
