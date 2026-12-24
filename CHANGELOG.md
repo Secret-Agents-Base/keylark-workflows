@@ -2,6 +2,10 @@
 
 Every release of these workflows, newest first. `@v1` points at the newest `v1.x.y`.
 
+## Unreleased
+
+- **A new workflow, `app-rollback`, puts an earlier version of your app live again.** You start it by hand with that version's image digest. It builds nothing, and your cell takes only a version that was live there before. The [README](README.md#go-back-to-an-earlier-version) shows the small file you add.
+
 ## v1.1.0
 
 - **A merge to `main` now puts your app live.** After the push, a new job, Deploy, asks your cell to run the image, waits up to 15 minutes and shows how it went. If you call `@v1` with a cell, this starts with your next merge that changes the app, with no change to your file. A version that doesn't get healthy is put back by the cell. If your cell has no deploy step yet, the run says so and ends green, and Keylark puts the version on your cell as before. To publish without deploying, stay on `@v1.0.0`.

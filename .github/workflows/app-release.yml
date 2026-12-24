@@ -569,9 +569,11 @@ jobs:
       # The step answers live, rolling, put_back, overtaken, paused, busy or refused. It finishes by itself, also when this
       # run is cancelled. After an error nobody knows whether the request got through, and asking again for a version that was
       # put back would start it again. So `status` comes first, and `deploy` again only when the step has no such request.
+      # app-rollback.yml has this script too, word for word (tests/steps_test.py), and ASKED_BY tells the two apart.
       - name: Ask the cell to run the image
         id: deploy
         env:
+          ASKED_BY: app-release
           CELL: ${{ inputs.cell }}
           SLUG: ${{ inputs.slug }}
           DIGEST: ${{ needs.build.outputs.digest }}
@@ -640,7 +642,10 @@ jobs:
             refused) title="${CELL} refused ${app}" text="${message:-The cell gave no reason.} Nothing changed on the cell." ;;
             paused) title="App deploys are paused on ${CELL}" text="Keylark has switched them off for now. Nothing changed on the cell. Re-run this job when they are on again." ;;
             busy) title="${CELL} was busy" text="Keylark was deploying the cell all this time. Nothing changed for this app. Re-run this job later." ;;
-            no_step) kind=notice title="${app} is published, not deployed" text="${CELL} has no deploy step for this repository yet. The image is in its registry, and Keylark puts it on the cell." ;;
+            no_step)
+              if [[ "$ASKED_BY" == app-release ]]; then
+                kind=notice title="${app} is published, not deployed" text="${CELL} has no deploy step for this repository yet. The image is in its registry, and Keylark puts it on the cell."
+              else title="${app} was not rolled back" text="${CELL} has no deploy step for this repository yet, so nothing changed. Ask Keylark to put the version back."; fi ;;
             denied) title="AWS refused the call to ${CELL}" text="Nothing changed on the cell. Tell Keylark, with this repository's id (${GITHUB_REPOSITORY_ID})." ;;
             error) title="${CELL} gave no answer" text="${message} Look at the app: this version may still go live. If it doesn't, re-run this job, and tell Keylark if that fails too." ;;
             *) title="${CELL} gave an answer this workflow doesn't know" text="It said '${answer//[^a-z_]/}'. Tell Keylark." ;;
@@ -653,7 +658,7 @@ jobs:
             echo
             echo "| | |"
             echo "|--|--|"
-            echo "| Commit | \`${GITHUB_SHA}\` |"
+            if [[ "$ASKED_BY" == app-release ]]; then echo "| Commit | \`${GITHUB_SHA}\` |"; fi
             echo "| Image digest | \`${DIGEST}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
           [[ "$kind" != error ]]

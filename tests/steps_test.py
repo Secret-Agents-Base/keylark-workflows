@@ -24,16 +24,17 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / ".github" / "workflows" / "app-release.yml"
+ROLLBACK = WORKFLOW.with_name("app-rollback.yml")
 CELL = {"CELL": "example-dev", "AWS_ACCOUNT": "123456789012", "CELL_REGION": "eu-central-1"}
 GOOD_MANIFEST = json.loads((ROOT / "tests" / "fixtures" / "hello" / "keylark" / "manifest.json").read_text())
 
 
-def step_script(step_id: str, job: str = "build") -> str:
-    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"][job]["steps"]
+def step_script(step_id: str, job: str = "build", workflow: Path = WORKFLOW) -> str:
+    steps = yaml.safe_load(workflow.read_text())["jobs"][job]["steps"]
     for step in steps:
         if step.get("id") == step_id:
             return step["run"]
-    raise AssertionError(f"no step {step_id} in {WORKFLOW}")
+    raise AssertionError(f"no step {step_id} in {workflow}")
 
 
 def run_bash(script: str, env: dict[str, str], cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -475,7 +476,8 @@ class DeployTest(unittest.TestCase):
                       "not authorized to perform: lambda:InvokeFunction on resource: arn:x ")
     NO_RIGHT = NOT_AUTHORIZED + "because no identity-based policy allows the lambda:InvokeFunction action"
 
-    def deploy(self, *replies: object, limit: str = "900", token: str = '{"value": "a-token"}') -> subprocess.CompletedProcess[str]:
+    def deploy(self, *replies: object, limit: str = "900", token: str = '{"value": "a-token"}',
+               asked_by: str = "app-release") -> subprocess.CompletedProcess[str]:
         """A dict is the step's answer, ERROR its own failure, any other text what the AWS CLI says as it fails."""
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
@@ -503,7 +505,7 @@ class DeployTest(unittest.TestCase):
                 "REPLIES": tmp, "TOKEN_ANSWER": str(t / "token"), "RUNNER_TEMP": tmp, "GITHUB_STEP_SUMMARY": str(t / "summary"),
                 "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "ask-token", "ACTIONS_ID_TOKEN_REQUEST_URL": "https://token.example/?v=1",
                 "GITHUB_SHA": "c" * 40, "GITHUB_REPOSITORY_ID": "42", "CELL": "example-dev", "SLUG": "hello", "VERSION": "0.1.0",
-                "DIGEST": self.DIGEST, "AWS_REGION": "eu-central-1", "LIMIT": limit,
+                "DIGEST": self.DIGEST, "AWS_REGION": "eu-central-1", "LIMIT": limit, "ASKED_BY": asked_by,
             }, t)
             result.calls = (t / "calls").read_text()  # type: ignore[attr-defined]
             result.asked = [json.loads(line) for line in (t / "asked").read_text().splitlines()]  # type: ignore[attr-defined]
@@ -594,12 +596,101 @@ class DeployTest(unittest.TestCase):
                 self.ends(result, "notice", "is published, not deployed")
                 self.assertEqual(result.actions, ["deploy"])  # type: ignore[attr-defined]
 
+    def test_a_rollback_there_is_red_because_nothing_was_put_back(self) -> None:
+        for said in (self.NO_FUNCTION, self.NO_RIGHT):
+            with self.subTest(said=said):
+                self.ends(self.deploy(said, asked_by="app-rollback"), "error", "was not rolled back")
+
+    def test_a_rollback_names_no_commit(self) -> None:
+        # The run's commit is main's newest, not the one the earlier version was built from.
+        self.assertIn("c" * 40, self.deploy({"answer": "live"}).summary)  # type: ignore[attr-defined]
+        summary = self.deploy({"answer": "live"}, asked_by="app-rollback").summary  # type: ignore[attr-defined]
+        self.assertNotIn("c" * 40, summary)
+        self.assertIn(self.DIGEST, summary)
+
     def test_any_other_refusal_by_aws_is_red(self) -> None:
         for why in ("with an explicit deny in a service control policy",
                     "because no service control policy allows the lambda:InvokeFunction action",
                     "because no identity-based policy allows the kms:Decrypt action", ""):
             with self.subTest(why=why):
                 self.ends(self.deploy(self.NOT_AUTHORIZED + why), "error", "AWS refused the call")
+
+
+class RollbackTest(unittest.TestCase):
+    """app-rollback.yml: what it takes, and that it asks the cell just as app-release does."""
+
+    DIGEST = "sha256:" + "a1" * 32
+    GOOD = {"SLUG": "hello", "DIGEST": DIGEST, "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/main", **CELL}
+
+    def check(self, **change: str) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output"
+            output.touch()
+            result = run_bash(step_script("inputs", "rollback", ROLLBACK), {**self.GOOD, **change, "GITHUB_OUTPUT": str(output)}, Path(tmp))
+            return result, dict(line.split("=", 1) for line in output.read_text().splitlines())
+
+    def job(self) -> dict:
+        jobs = yaml.safe_load(ROLLBACK.read_text())["jobs"]
+        self.assertEqual(list(jobs), ["rollback"])
+        return jobs["rollback"]
+
+    def test_a_digest_passes_also_with_space_around_it(self) -> None:
+        for pasted in (self.DIGEST, f"  {self.DIGEST}\n"):
+            with self.subTest(pasted=pasted):
+                result, outputs = self.check(DIGEST=pasted)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(outputs, {"digest": self.DIGEST, "version": "(sha256:a1a1a1a1a1a1)"})
+
+    def test_a_wrong_digest_is_refused_and_says_where_the_right_one_is(self) -> None:
+        for wrong in ("", "latest", "0.1.0-991-2", "a1" * 32, "sha256:" + "a" * 63, "sha256:" + "A1" * 32, self.DIGEST + "0"):
+            with self.subTest(wrong=wrong):
+                result, outputs = self.check(DIGEST=wrong)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Open an earlier release run of this app that ended live, and copy the Image digest from its summary", result.stdout)
+                self.assertEqual(outputs, {})
+
+    def test_only_a_run_by_hand_on_main_may_roll_back(self) -> None:
+        for change, words in (({"GITHUB_EVENT_NAME": "push"}, "started by hand"), ({"GITHUB_EVENT_NAME": "pull_request"}, "started by hand"),
+                              ({"GITHUB_EVENT_NAME": "schedule"}, "started by hand"), ({"GITHUB_REF": "refs/heads/other"}, "on main"),
+                              ({"GITHUB_REF": "refs/tags/main"}, "on main")):
+            with self.subTest(**change):
+                result, _ = self.check(**change)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(words, result.stdout)
+
+    def test_the_other_inputs_are_checked_too(self) -> None:
+        for change in ({"SLUG": "Hello"}, {"CELL": "Example Dev"}, {"CELL": ""}, {"AWS_ACCOUNT": "1234"}, {"CELL_REGION": "europe"}):
+            with self.subTest(**change):
+                self.assertNotEqual(self.check(**change)[0].returncode, 0)
+
+    def test_the_inputs_are_checked_before_the_sign_in(self) -> None:
+        self.assertEqual([step.get("id") for step in self.job()["steps"]], ["inputs", "aws", None, "deploy"])
+
+    def test_it_asks_the_cell_with_app_releases_own_script(self) -> None:
+        self.assertEqual(step_script("deploy", "rollback", ROLLBACK), step_script("deploy", "deploy"))
+        ours, theirs = (next(step["env"] for step in steps if step.get("id") == "deploy")
+                        for steps in (self.job()["steps"], yaml.safe_load(WORKFLOW.read_text())["jobs"]["deploy"]["steps"]))
+        self.assertEqual(ours.keys(), theirs.keys())
+        for name in ("CELL", "SLUG", "AWS_REGION", "AWS_MAX_ATTEMPTS", "LIMIT"):
+            self.assertEqual(ours[name], theirs[name])
+        self.assertEqual((ours["ASKED_BY"], theirs["ASKED_BY"]), ("app-rollback", "app-release"))
+        self.assertEqual(ours["DIGEST"], "${{ steps.inputs.outputs.digest }}")  # the checked one, not what was pasted
+
+    def test_its_job_holds_a_token_and_runs_nothing_of_the_callers(self) -> None:
+        workflow, job = yaml.safe_load(ROLLBACK.read_text()), self.job()
+        self.assertEqual((workflow["permissions"], job["permissions"]), ({"contents": "read"}, {"id-token": "write"}))
+        self.assertFalse(job.keys() & {"container", "services", "uses", "secrets"})
+        self.assertEqual([step["uses"].split("@")[0] for step in job["steps"] if "uses" in step], ["aws-actions/configure-aws-credentials"])
+        self.assertIn(":role/proto-GitHubRollback-${{ inputs.cell }}-${{ github.repository_id }}", job["steps"][1]["with"]["role-to-assume"])
+        for step in job["steps"]:
+            self.assertNotIn("${{", step.get("run", ""))
+
+    def test_the_readmes_file_is_one_it_takes(self) -> None:
+        caller = next(c for c in map(yaml.safe_load, re.findall(r"```yaml\n(.*?)```", (ROOT / "README.md").read_text(), re.S)) if c["name"] == "rollback")
+        self.assertEqual(list(caller[True]), ["workflow_dispatch"])
+        call = caller["jobs"]["rollback"]
+        self.assertEqual(call["permissions"], {"contents": "read", "id-token": "write"})
+        self.assertEqual(call["with"].keys(), yaml.safe_load(ROLLBACK.read_text())[True]["workflow_call"]["inputs"].keys())
 
 
 class ReadImageTest(unittest.TestCase):
