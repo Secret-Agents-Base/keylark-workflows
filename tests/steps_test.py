@@ -601,6 +601,15 @@ class DeployTest(unittest.TestCase):
             with self.subTest(said=said):
                 self.ends(self.deploy(said, asked_by="app-rollback"), "error", "was not rolled back")
 
+    def test_a_rollback_whose_version_does_not_start_never_reads_as_done(self) -> None:
+        # "Put back" and "the version from before" are what the person asked for, and the bad version still runs.
+        result = self.deploy({"answer": "put_back"}, asked_by="app-rollback")
+        self.ends(result, "error", "did not start, so nothing was rolled back")
+        said = result.stdout + result.summary  # type: ignore[attr-defined]
+        self.assertIn("The version that ran before this rollback still runs", said)
+        for misleading in ("was put back", "version from before", "new version"):
+            self.assertNotIn(misleading, said)
+
     def test_only_a_release_that_is_still_starting_says_to_start_it_again(self) -> None:
         # Started by hand on main after a rollback, app-release would put the newer version live again.
         again = "start this workflow by hand on main"

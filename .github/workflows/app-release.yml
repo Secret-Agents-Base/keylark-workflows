@@ -640,7 +640,10 @@ jobs:
             rolling)
               kind=warning title="${app} is still starting on ${CELL}" text="There is no result yet. The cell goes on by itself: it puts the version live when it is healthy, and keeps the old one if it never is. Look at the app in a few minutes."
               if [[ "$ASKED_BY" == app-release ]]; then text+=" If it still shows the old version, start this workflow by hand on main."; fi ;;
-            put_back) title="${app} was put back" text="The new version didn't start, or didn't answer its health check. The version from before still runs. Look at the app's own log, and merge a fix." ;;
+            put_back)
+              if [[ "$ASKED_BY" == app-release ]]; then
+                title="${app} was put back" text="The new version didn't start, or didn't answer its health check. The version from before still runs. Look at the app's own log, and merge a fix."
+              else title="${app} did not start, so nothing was rolled back" text="The earlier version didn't start, or didn't answer its health check. The version that ran before this rollback still runs. Look at the app's own log, then roll back to another version or merge a fix."; fi ;;
             refused) title="${CELL} refused ${app}" text="${message:-The cell gave no reason.} Nothing changed on the cell." ;;
             paused) title="App deploys are paused on ${CELL}" text="Keylark has switched them off for now. Nothing changed on the cell. Re-run this job when they are on again." ;;
             busy) title="${CELL} was busy" text="Keylark was deploying the cell all this time. Nothing changed for this app. Re-run this job later." ;;
