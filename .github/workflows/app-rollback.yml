@@ -1,0 +1,182 @@
+# Keylark app rollback: puts an earlier version of a customer app live again on its cell. It builds nothing: it asks the cell's
+# deploy step for an image that is in the cell's registry already, and shows how it went. A person starts it by hand on
+# main, from one small file in the caller's repo (README.md). The step takes only a version that was live on that cell.
+# The one job signs in with GitHub's short-lived token (id-token: write), as a role that may call the deploy step and
+# nothing else. It runs none of the caller's code: no checkout, no build, no container.
+#
+# Every input reaches a `run:` step through `env:`, never through a `${{ }}` inside the script.
+name: app-rollback
+
+on:
+  workflow_call:
+    inputs:
+      slug:
+        description: The app's slug, as its manifest says.
+        type: string
+        required: true
+      digest:
+        description: The image digest of the version to go back to (sha256 and 64 hex characters), from the summary of an earlier release run.
+        type: string
+        required: true
+      cell:
+        description: The cell the app runs on, as Keylark named it (such as example-dev).
+        type: string
+        required: true
+      aws-account:
+        description: The cell's AWS account number, in quotes (12 digits).
+        type: string
+        required: true
+      aws-region:
+        description: The cell's AWS region, such as eu-central-1.
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  rollback:
+    name: Roll back
+    runs-on: ubuntu-latest
+    timeout-minutes: 30  # longer than LIMIT and one last call, so the last step always ends by itself
+    # Never add a step that runs the caller's code, or an action that isn't needed: any step here could ask for the token.
+    permissions:
+      id-token: write
+    steps:
+      - name: Check the inputs
+        id: inputs
+        env:
+          SLUG: ${{ inputs.slug }}
+          DIGEST: ${{ inputs.digest }}
+          CELL: ${{ inputs.cell }}
+          AWS_ACCOUNT: ${{ inputs.aws-account }}
+          CELL_REGION: ${{ inputs.aws-region }}
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || fail "a rollback is started by hand: call app-rollback from a file with only workflow_dispatch under on."
+          [[ "$GITHUB_REF" == refs/heads/main ]] || fail "start the rollback on main: the cell takes no other branch."
+          [[ "$SLUG" =~ ^[a-z][a-z0-9-]{0,18}[a-z0-9]$ ]] || fail "slug '$SLUG' is not an app slug: 2 to 20 of a-z, 0-9 and -, starting with a letter."
+          # A pasted value often has a space or a line break around it.
+          DIGEST="${DIGEST//[[:space:]]/}"
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "'$DIGEST' is not an image digest. Open an earlier release run of this app that ended live, and copy the Image digest from its summary: sha256: and 64 characters."
+          [[ "$CELL" =~ ^[a-z][a-z0-9-]{0,30}[a-z0-9]$ ]] || fail "cell '$CELL' is not a cell's name: use the one Keylark gave you, such as example-dev."
+          [[ "$AWS_ACCOUNT" =~ ^[0-9]{12}$ ]] || fail "aws-account must be 12 digits, in quotes, not '$AWS_ACCOUNT'."
+          [[ "$CELL_REGION" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]$ ]] || fail "aws-region '$CELL_REGION' is not an AWS region, such as eu-central-1."
+          {
+            echo "digest=$DIGEST"
+            echo "version=(${DIGEST:0:19})"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Sign in to the cell's AWS account
+        id: aws
+        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: arn:aws:iam::${{ inputs.aws-account }}:role/proto-GitHubRollback-${{ inputs.cell }}-${{ github.repository_id }}
+          role-session-name: app-rollback-${{ github.run_id }}
+          aws-region: ${{ inputs.aws-region }}
+
+      - name: Say what a refused sign-in means
+        if: failure() && steps.aws.outcome == 'failure'
+        env:
+          CELL: ${{ inputs.cell }}
+        run: |
+          echo "::error::${CELL} did not accept this repository's sign-in, so nothing changed. Check cell, aws-account and aws-region, and that your file calls app-rollback at @v1 or an exact v1 tag. If they are right, ask Keylark whether this repository (id ${GITHUB_REPOSITORY_ID}) may roll back on it."
+
+      # The script is app-release's own, word for word (its Deploy job explains it; tests/steps_test.py keeps the two the same).
+      - name: Ask the cell to run the image
+        id: deploy
+        env:
+          ASKED_BY: app-rollback
+          CELL: ${{ inputs.cell }}
+          SLUG: ${{ inputs.slug }}
+          DIGEST: ${{ steps.inputs.outputs.digest }}
+          VERSION: ${{ steps.inputs.outputs.version }}
+          AWS_REGION: ${{ inputs.aws-region }}
+          AWS_MAX_ATTEMPTS: "1"
+          LIMIT: "900"
+        run: |
+          set -o pipefail
+          request="$RUNNER_TEMP/deploy-request.json" reply="$RUNNER_TEMP/deploy-reply.json"
+          trap 'rm -f "$request" "$reply"' EXIT
+
+          # One call. Sets `answer`, with `message`, `check`, `deployment` and `url` as the step gave them, each on one line.
+          # `error`: there was no answer. `no_step`: AWS says this cell has no deploy step for this repository, by its
+          # function that doesn't exist, or its publish role without the right to call one. Keylark gives both together.
+          # The step's own refusal is an answer, so it can't be taken for that.
+          ask() {
+            local token said
+            answer=error message="" check="" deployment="" url=""
+            token="$(curl -fsS --max-time 30 -G --data-urlencode "audience=keylark-app-deploy:${CELL}" \
+              -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "$ACTIONS_ID_TOKEN_REQUEST_URL" \
+              | jq -er '.value | select(length > 0)')" || { message="GitHub gave no token."; return; }
+            echo "::add-mask::$token"
+            ACTION="$1" TOKEN="$token" jq -n '{action: env.ACTION, slug: env.SLUG, token: env.TOKEN}
+              + (if env.ACTION == "deploy" then {digest: env.DIGEST} else {} end)' > "$request"
+            # The function has 5 minutes. When it fails, the CLI still ends well, and FunctionError isn't "None".
+            if ! said="$(aws lambda invoke --function-name "proto-app-deploy-${CELL}" --region "$AWS_REGION" \
+              --cli-binary-format raw-in-base64-out --payload "file://$request" --cli-read-timeout 330 \
+              --query FunctionError --output text "$reply" 2>&1)"; then
+              case "$said" in
+                *"(ResourceNotFoundException)"* | *"(AccessDeniedException)"*"no identity-based policy allows the lambda:InvokeFunction action"*) answer=no_step ;;
+                *"(AccessDeniedException)"*) answer=denied ;;
+                *) message="The call to the cell failed." ;;
+              esac
+              return
+            fi
+            [[ "$said" == None ]] || { message="The cell's deploy step had an error of its own. Keylark's log has it."; return; }
+            field() { jq -r --arg name "$1" '.[$name] // "" | tostring | gsub("[\r\n]+"; " ")' "$reply" || true; }
+            answer="$(field answer)" message="$(field message)" check="$(field check)" deployment="$(field deployment)" url="$(field url)"
+          }
+
+          action=deploy
+          while true; do
+            ask "$action"
+            echo "$(date -u +%T) ${action}: ${answer:-nothing}${check:+, ${check}}${message:+: ${message}}"
+            pause=10
+            case "$answer" in
+              error) action=status ;;
+              busy) pause=30 ;;  # Keylark deploys the cell itself: the same question again
+              rolling) if [[ -n "$deployment" ]]; then action=status; else action=deploy; fi ;;
+              refused)
+                [[ "$check" == unknown_run ]] || break
+                answer=error message="The cell has no request from this run." action=deploy ;;
+              *) break ;;
+            esac
+            (( SECONDS < LIMIT )) || break
+            sleep "$pause"
+          done
+
+          app="${SLUG} ${VERSION}" kind=error
+          case "$answer" in
+            live) kind=notice title="${app} is live on ${CELL}" text="It runs and answers its health check.${url:+ Open it at ${url}}" ;;
+            overtaken) kind=notice title="${app} was overtaken" text="A newer run of this app came in, and that version goes live instead." ;;
+            rolling)
+              kind=warning title="${app} is still starting on ${CELL}" text="There is no result yet. The cell goes on by itself: it puts the version live when it is healthy, and keeps the old one if it never is. Look at the app in a few minutes."
+              if [[ "$ASKED_BY" == app-release ]]; then text+=" If it still shows the old version, start this workflow by hand on main."; fi ;;
+            put_back)
+              if [[ "$ASKED_BY" == app-release ]]; then
+                title="${app} was put back" text="The new version didn't start, or didn't answer its health check. The version from before still runs. Look at the app's own log, and merge a fix."
+              else title="${app} did not start, so nothing was rolled back" text="The earlier version didn't start, or didn't answer its health check. The version that ran before this rollback still runs. Look at the app's own log, then roll back to another version or merge a fix."; fi ;;
+            refused) title="${CELL} refused ${app}" text="${message:-The cell gave no reason.} Nothing changed on the cell." ;;
+            paused) title="App deploys are paused on ${CELL}" text="Keylark has switched them off for now. Nothing changed on the cell. Re-run this job when they are on again." ;;
+            busy) title="${CELL} was busy" text="Keylark was deploying the cell all this time. Nothing changed for this app. Re-run this job later." ;;
+            no_step)
+              if [[ "$ASKED_BY" == app-release ]]; then
+                kind=notice title="${app} is published, not deployed" text="${CELL} has no deploy step for this repository yet. The image is in its registry, and Keylark puts it on the cell."
+              else title="${app} was not rolled back" text="${CELL} has no deploy step for this repository yet, so nothing changed. Ask Keylark to put the version back."; fi ;;
+            denied) title="AWS refused the call to ${CELL}" text="Nothing changed on the cell. Tell Keylark, with this repository's id (${GITHUB_REPOSITORY_ID})." ;;
+            error) title="${CELL} gave no answer" text="${message} Look at the app: this version may still go live. If it doesn't, re-run this job, and tell Keylark if that fails too." ;;
+            *) title="${CELL} gave an answer this workflow doesn't know" text="It said '${answer//[^a-z_]/}'. Tell Keylark." ;;
+          esac
+          echo "::${kind} title=${title}::${text}"
+          {
+            echo "### ${title}"
+            echo
+            echo "$text"
+            echo
+            echo "| | |"
+            echo "|--|--|"
+            if [[ "$ASKED_BY" == app-release ]]; then echo "| Commit | \`${GITHUB_SHA}\` |"; fi
+            echo "| Image digest | \`${DIGEST}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          [[ "$kind" != error ]]
