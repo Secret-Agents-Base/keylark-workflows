@@ -601,6 +601,15 @@ class DeployTest(unittest.TestCase):
             with self.subTest(said=said):
                 self.ends(self.deploy(said, asked_by="app-rollback"), "error", "was not rolled back")
 
+    def test_only_a_release_that_is_still_starting_says_to_start_it_again(self) -> None:
+        # Started by hand on main after a rollback, app-release would put the newer version live again.
+        again = "start this workflow by hand on main"
+        for asked_by, says in (("app-release", True), ("app-rollback", False)):
+            with self.subTest(asked_by):
+                result = self.deploy(self.ROLLING, limit="0", asked_by=asked_by)
+                self.ends(result, "warning", "still starting")
+                self.assertEqual(again in result.stdout, says)
+
     def test_a_rollback_names_no_commit(self) -> None:
         # The run's commit is main's newest, not the one the earlier version was built from.
         self.assertIn("c" * 40, self.deploy({"answer": "live"}).summary)  # type: ignore[attr-defined]
