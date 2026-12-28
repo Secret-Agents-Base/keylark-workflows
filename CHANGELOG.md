@@ -2,9 +2,9 @@
 
 Every release of these workflows, newest first. `@v1` points at the newest `v1.x.y`.
 
-## Unreleased
+## v1.2.0
 
-- **A new workflow, `app-rollback`, puts an earlier version of your app live again.** You start it by hand with that version's image digest. It builds nothing, and your cell takes only a version that was live there before. It stays until the next merge that publishes the app, so revert or fix `main` first. The [README](README.md#go-back-to-an-earlier-version) shows the small file you add.
+- **A new workflow, `app-rollback`, puts an earlier version of your app live again.** You start it by hand with that version's image digest. It builds nothing, and your cell takes only a version that was live there before. It works only once Keylark has let your repository roll back on that cell, so ask before you need it. The earlier version stays until the next merge that publishes the app, so revert or fix `main` first. The [README](https://github.com/Secret-Agents-Base/keylark-workflows/blob/v1.2.0/README.md#go-back-to-an-earlier-version) shows the small file you add.
 
 ## v1.1.0
 
