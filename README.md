@@ -88,9 +88,50 @@ README too. When the `context` or the Dockerfile is a symbolic link, every merge
 | Paused, or busy | Keylark has switched deploys off for now, or was deploying the cell. Re-run the job later. | red |
 | No answer | The call to the cell failed. The version may still go live, so look at the app before you re-run the job. | red |
 
-To go back to an older version, revert the change and merge. An older run started again is refused.
+An older run started again is refused. To go back to an older version, revert the change and merge, or roll back.
 
-### Inputs
+### Go back to an earlier version
+
+Add `.github/workflows/rollback.yml` to the same repository:
+
+```yaml
+name: rollback
+on:
+  workflow_dispatch:           # by hand only, on main
+    inputs:
+      digest:
+        description: The Image digest from the summary of an earlier release run
+        required: true
+jobs:
+  rollback:
+    permissions:
+      contents: read
+      id-token: write
+    uses: Secret-Agents-Base/keylark-workflows/.github/workflows/app-rollback.yml@v1
+    with:
+      slug: hello
+      digest: ${{ inputs.digest }}
+      cell: example-dev
+      aws-account: "123456789012"
+      aws-region: eu-central-1
+```
+
+Start it from the Actions tab, with the image digest of the version you want. The digest is in the summary of the release
+run that published it. The rollback builds nothing: the cell runs that image again. Only a version that was live on your
+cell before is taken.
+
+The run ends as in the table above, with two differences:
+
+- **The earlier version doesn't start:** the run is red and says that nothing was rolled back. The version that ran before
+  the rollback still runs.
+- **Your cell has no deploy step for this repository yet:** the run is red too, because nothing changed.
+
+The earlier version stays until your next merge that publishes the app, or until somebody starts the release by hand. See
+[Which merges publish your app](#which-merges-publish-your-app): a change to any file in `.github/workflows` counts, also
+one to `rollback.yml`. Your `main` still holds the newer code, so **revert or fix it before you merge anything else**.
+Otherwise the version you went back from can go live again.
+
+### Inputs of app-release
 
 | Input | Default | What it is |
 |--|--|--|
@@ -105,7 +146,7 @@ To go back to an older version, revert the change and merge. An older run starte
 | `aws-account` | none | The cell's AWS account number, in quotes. |
 | `aws-region` | none | The cell's AWS region. |
 
-### Outputs
+### Outputs of app-release
 
 | Output | What it is |
 |--|--|
