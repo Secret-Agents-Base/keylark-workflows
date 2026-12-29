@@ -476,7 +476,7 @@ class DeployTest(unittest.TestCase):
                       "not authorized to perform: lambda:InvokeFunction on resource: arn:x ")
     NO_RIGHT = NOT_AUTHORIZED + "because no identity-based policy allows the lambda:InvokeFunction action"
 
-    def deploy(self, *replies: object, limit: str = "900", token: str = '{"value": "a-token"}',
+    def deploy(self, *replies: object, limit: str = "1200", token: str = '{"value": "a-token"}',
                asked_by: str = "app-release") -> subprocess.CompletedProcess[str]:
         """A dict is the step's answer, ERROR its own failure, any other text what the AWS CLI says as it fails."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -890,6 +890,16 @@ class WorkflowShapeTest(unittest.TestCase):
         job = yaml.safe_load(WORKFLOW.read_text())["jobs"]["deploy"]
         limit = next(int(step["env"]["LIMIT"]) for step in job["steps"] if step.get("id") == "deploy")
         self.assertGreater(job["timeout-minutes"] * 60, limit + 330 + 120)
+
+    def test_the_wait_outlasts_a_version_that_never_answers(self) -> None:
+        # On a real cell, on 29 December 2026, AWS gave up after three tries and 12 minutes 50 seconds. A run that stops
+        # asking before that ends green, on a version that is then put back.
+        for path in (WORKFLOW, ROLLBACK):
+            steps = next(iter(job for job in yaml.safe_load(path.read_text())["jobs"].values()
+                              if any(step.get("id") == "deploy" for step in job["steps"])))["steps"]
+            with self.subTest(path.name):
+                limit = next(int(step["env"]["LIMIT"]) for step in steps if step.get("id") == "deploy")
+                self.assertGreaterEqual(limit, 770 + 5 * 60)
 
     def test_the_image_is_checked_before_the_sign_in(self) -> None:
         ids = [step.get("id") for step in yaml.safe_load(WORKFLOW.read_text())["jobs"]["publish"]["steps"]]

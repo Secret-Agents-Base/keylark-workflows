@@ -93,7 +93,7 @@ jobs:
           VERSION: ${{ steps.inputs.outputs.version }}
           AWS_REGION: ${{ inputs.aws-region }}
           AWS_MAX_ATTEMPTS: "1"
-          LIMIT: "900"
+          LIMIT: "1200"
         run: |
           set -o pipefail
           request="$RUNNER_TEMP/deploy-request.json" reply="$RUNNER_TEMP/deploy-reply.json"

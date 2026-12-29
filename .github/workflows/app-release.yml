@@ -580,7 +580,7 @@ jobs:
           VERSION: ${{ needs.build.outputs.version }}
           AWS_REGION: ${{ inputs.aws-region }}
           AWS_MAX_ATTEMPTS: "1"  # the loop below asks again, each time with a fresh token
-          LIMIT: "900"  # how many seconds to go on asking
+          LIMIT: "1200"  # how many seconds to go on asking: a cell can need 13 minutes to give up on a version
         run: |
           set -o pipefail
           request="$RUNNER_TEMP/deploy-request.json" reply="$RUNNER_TEMP/deploy-reply.json"

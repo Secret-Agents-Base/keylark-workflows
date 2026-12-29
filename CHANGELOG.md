@@ -2,6 +2,10 @@
 
 Every release of these workflows, newest first. `@v1` points at the newest `v1.x.y`.
 
+## Unreleased
+
+- **A deploy or a rollback waits up to 20 minutes for its result, no longer 15.** A version that starts but never answers its health check can take a cell about 13 minutes to give up on. The run now has time to see that and end red, with "was put back". Nothing to change on your side.
+
 ## v1.2.0
 
 - **A new workflow, `app-rollback`, puts an earlier version of your app live again.** You start it by hand with that version's image digest. It builds nothing, and your cell takes only a version that was live there before. It works only once Keylark has let your repository roll back on that cell, so ask before you need it. The earlier version stays until the next merge that publishes the app, so revert or fix `main` first. The [README](https://github.com/Secret-Agents-Base/keylark-workflows/blob/v1.2.0/README.md#go-back-to-an-earlier-version) shows the small file you add.

@@ -55,7 +55,7 @@ store.
 5. On `main`, for a push or a run you start by hand: signs in to your cell's AWS account with the run's own
    short-lived token, and pushes that same image to your app's registry, `proto-app-<slug>`. It then reads the image
    back and compares the digest.
-6. Asks your cell to run that image, waits up to 15 minutes, and shows how it went (below).
+6. Asks your cell to run that image, waits up to 20 minutes, and shows how it went (below).
 7. Writes the image digest, the app's version and the registry tag into the run summary.
 
 ### Which merges publish your app
@@ -81,7 +81,7 @@ README too. When the `context` or the Dockerfile is a symbolic link, every merge
 |--|--|--|
 | Live | The new version runs and answers its health check. | green |
 | Overtaken | A newer run of this app came in, and that version goes live instead. | green |
-| Still starting | No result after 15 minutes. The cell goes on by itself. | green, with a warning |
+| Still starting | No result after 20 minutes. The cell goes on by itself. | green, with a warning |
 | Published, not deployed | Your cell has no deploy step for this repository yet. Keylark puts the version on your cell. | green |
 | Put back | The new version didn't start or didn't answer its health check. The one from before still runs. | red |
 | Refused | A check failed. The message says which, and what to do. | red |
