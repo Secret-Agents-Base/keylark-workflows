@@ -5,6 +5,7 @@ Every release of these workflows, newest first. `@v1` points at the newest `v1.x
 ## Unreleased
 
 - **A deploy or a rollback waits up to 20 minutes for its result, no longer 15.** A version that starts but never answers its health check can take a cell about 13 minutes to give up on. The run now has time to see that and end red, with "was put back". Nothing to change on your side.
+- **A new workflow, `kit-release`, for Keylark's own kits.** It tests a kit against the platform release it pins, builds and checks its packages, and adds them to Keylark's package store. It doesn't serve a customer's repository yet, and `app-release` and `app-rollback` are unchanged by it.
 
 ## v1.2.0
 

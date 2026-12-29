@@ -1,0 +1,525 @@
+# Keylark kit release: tests a kit against the platform release its platform.json pins, builds its three packages (two
+# Python wheels and an npm package), checks them, and on main adds them to the kit's area of Keylark's package store. For
+# now it serves Keylark's own kits only: a kit's repository calls it from one small file, and Keylark sets up its two roles.
+#   fetch     signs in (id-token: write) to read the store: the platform's three packages, by platform.json's version and
+#             hashes, and the newest copy of the package check. It works out the release's name. It runs nothing of the kit's.
+#   build     the kit's code, with no token: the platform's own command tests the kit and writes its packages.
+#   check     reads those packages with the check fetch got, with no token, and notes each file's hash.
+#   publish   on main only, signs in to add packages, and uploads exactly the files the check read, by their hashes.
+# Only fetch and publish may sign in, and neither runs any of the kit's code. The store's roles are what limits them: each
+# trusts one repository, by its numeric ids; the publish role also asks for main and for this file at a v1 tag. It can add a
+# version and never read, change or delete one. The checks here give a clear message sooner; they are not the protection.
+#
+# The release's name comes from the commit: vYYYY.MM.DD by its UTC day for the day's first commit on main, then .2, .3. So
+# a second run for a commit has the same name, and the packages have the same bytes. The store refuses other bytes under a
+# name it has.
+#
+# Every input reaches a `run:` step through `env:`, never through a `${{ }}` inside the script.
+name: kit-release
+
+on:
+  workflow_call:
+    inputs:
+      kit:
+        description: The kit's id, one word of a-z and 0-9, starting with a letter.
+        type: string
+        required: true
+      node-version:
+        description: The Node version the kit's screens are tested and built on, in quotes. Give the one the platform release uses.
+        type: string
+        required: true
+      aws-account:
+        description: The package store's AWS account number, in quotes (12 digits).
+        type: string
+        required: true
+      aws-region:
+        description: The package store's AWS region, such as us-east-1.
+        type: string
+        required: true
+    outputs:
+      release:
+        description: The release's name, such as v2027.03.04. A pull request gets the name a merge at that moment would have.
+        value: ${{ jobs.fetch.outputs.release }}
+      version:
+        description: The packages' version, such as 2027.304.0.
+        value: ${{ jobs.fetch.outputs.version }}
+
+permissions:
+  contents: read
+
+jobs:
+  fetch:
+    name: Fetch the platform
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # This job and `publish` may ask GitHub for a token. Never add a step here that runs the kit's code: it is read as data.
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      release: ${{ steps.name.outputs.release }}
+      version: ${{ steps.name.outputs.version }}
+      publish: ${{ steps.inputs.outputs.publish }}
+      platform-version: ${{ steps.platform.outputs.version }}
+      check-file: ${{ steps.packages.outputs.check-file }}
+      check-sha256: ${{ steps.packages.outputs.check-sha256 }}
+    steps:
+      - name: Check the inputs
+        id: inputs
+        env:
+          KIT: ${{ inputs.kit }}
+          AWS_ACCOUNT: ${{ inputs.aws-account }}
+          STORE_REGION: ${{ inputs.aws-region }}
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          [[ "$KIT" =~ ^[a-z][a-z0-9]{1,30}$ && "$KIT" != core && "$KIT" != release ]] || fail "kit '$KIT' is not a kit's id: one word of a-z and 0-9, starting with a letter."
+          [[ "$AWS_ACCOUNT" =~ ^[0-9]{12}$ ]] || fail "aws-account must be 12 digits, in quotes, not '$AWS_ACCOUNT'."
+          [[ "$STORE_REGION" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]$ ]] || fail "aws-region '$STORE_REGION' is not an AWS region, such as us-east-1."
+          # The store's publish role trusts main only. A pull request fetches, builds and checks.
+          publish=false
+          if [[ "$GITHUB_REF" == refs/heads/main && ( "$GITHUB_EVENT_NAME" == push || "$GITHUB_EVENT_NAME" == workflow_dispatch ) ]]; then
+            publish=true
+          fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+
+      # The whole history: the release's name is counted from it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Name the release
+        id: name
+        run: |
+          [[ "$(git rev-parse --is-shallow-repository)" == false ]] || { echo "::error::the whole history is needed to name the release."; exit 1; }
+          git log --first-parent --format=%ct HEAD > "$RUNNER_TEMP/commit-times"
+          python3 -I - "$RUNNER_TEMP/commit-times" <<'PY'  # -I: never a module from the checkout
+          import datetime, os, sys
+
+          with open(sys.argv[1], encoding="ascii") as f:
+              days = [datetime.datetime.fromtimestamp(int(line), datetime.timezone.utc).date() for line in f]
+          day = days[0]
+          if max(days) > day:
+              print(f"::error::this commit is dated {day}, and an earlier commit of the branch {max(days)}, so its release "
+                    "would be older than one that is out. Merge another commit.")
+              sys.exit(1)
+          number = days.count(day)
+          release = f"v{day:%Y.%m.%d}" + (f".{number}" if number > 1 else "")
+          version = f"{day.year}.{day.month * 100 + day.day}.{number if number > 1 else 0}"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"release={release}\nversion={version}\n")
+          print(f"{release}, version {version}")
+          PY
+
+      - name: Read platform.json
+        id: platform
+        run: |
+          python3 -I - <<'PY'  # -I: never a module from the checkout
+          import datetime, json, os, re, sys
+
+          def fail(msg):
+              print(f"::error title=platform.json::{msg}")
+              sys.exit(1)
+
+          if os.path.islink("platform.json") or not os.path.isfile("platform.json"):
+              fail("the repository has no platform.json, the file that says which platform release the kit is built on.")
+          try:
+              with open("platform.json", encoding="utf-8") as f:
+                  pin = json.load(f)
+          except ValueError as error:
+              fail(f"it is not JSON: {error}")
+          pin = pin if isinstance(pin, dict) else {}
+          release, version, hashes = pin.get("release"), pin.get("version"), pin.get("sha256")
+          found = re.fullmatch(r"v([0-9]{4})\.([0-9]{2})\.([0-9]{2})(?:\.([2-9]|[1-9][0-9]+))?", release, re.ASCII) if isinstance(release, str) else None
+          if found is None:
+              fail("release must be a platform release's name: vYYYY.MM.DD, or vYYYY.MM.DD.N with N from 2.")
+          year, month, day, number = (int(x or 0) for x in found.groups())
+          try:
+              datetime.date(year, month, day)
+          except ValueError:
+              fail("release names a day that does not exist.")
+          want = f"{year}.{month * 100 + day}.{number}"
+          if version != want:
+              fail(f"version must be {want}, the version of {release}.")
+          hashes = hashes if isinstance(hashes, dict) else {}
+          for name in ("core", "testing", "screens"):
+              if not isinstance(hashes.get(name), str) or not re.fullmatch(r"[0-9a-f]{64}", hashes[name], re.ASCII):
+                  fail(f"sha256.{name} must be the package's SHA-256, 64 characters of 0-9 and a-f.")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"version={version}\n" + "".join(f"{n}={hashes[n]}\n" for n in ("core", "testing", "screens")))
+          print(f"platform {release}, version {version}")
+          PY
+
+      - name: Sign in to read the package store
+        id: aws
+        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: arn:aws:iam::${{ inputs.aws-account }}:role/proto-package-test-kit-${{ inputs.kit }}
+          role-session-name: kit-release-${{ github.run_id }}
+          role-duration-seconds: 3600
+          aws-region: ${{ inputs.aws-region }}
+
+      - name: Say what a refused sign-in means
+        if: failure() && steps.aws.outcome == 'failure'
+        env:
+          KIT: ${{ inputs.kit }}
+        run: |
+          echo "::error::the package store did not accept this repository's sign-in. Check kit, aws-account and aws-region. If they are right, ask Keylark whether this repository (id ${GITHUB_REPOSITORY_ID}) is the one of the kit ${KIT}."
+
+      # The token is masked at once, and held in this step and in two files that go when it ends.
+      - name: Fetch the packages
+        id: packages
+        env:
+          ACCOUNT: ${{ inputs.aws-account }}
+          REGION: ${{ inputs.aws-region }}
+          VERSION: ${{ steps.platform.outputs.version }}
+          CORE: ${{ steps.platform.outputs.core }}
+          TESTING: ${{ steps.platform.outputs.testing }}
+          SCREENS: ${{ steps.platform.outputs.screens }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+          umask 077
+          platform="$RUNNER_TEMP/platform"; check="$RUNNER_TEMP/check"; work="$RUNNER_TEMP/fetch"
+          mkdir "$platform" "$check" "$work"
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"  # never the checkout: npm reads an .npmrc where it runs
+          endpoint() {
+            aws codeartifact get-repository-endpoint --domain keylark --domain-owner "$ACCOUNT" --repository core \
+              --region "$REGION" --format "$1" --query repositoryEndpoint --output text
+          }
+          token="$(aws codeartifact get-authorization-token --domain keylark --domain-owner "$ACCOUNT" --region "$REGION" \
+            --duration-seconds 3600 --query authorizationToken --output text)"
+          printf '::add-mask::%s\n' "$token"
+          [[ -n "$token" && "$token" != None ]] || fail "the package store gave no token."
+          pypi="$(endpoint pypi)"; pypi="${pypi%/}/"
+          npm_registry="$(endpoint npm)"; npm_registry="${npm_registry%/}/"
+          printf '[global]\nindex-url = %s://aws:%s@%ssimple/\n' "${pypi%%://*}" "$token" "${pypi#*://}" > pip.conf
+          printf '@keylark:registry=%s\n//%s:_authToken=%s\n' "$npm_registry" "${npm_registry#*://}" "$token" > npmrc
+          pip_get() {
+            PIP_CONFIG_FILE="$work/pip.conf" python3 -m pip download --quiet --disable-pip-version-check --no-cache-dir --no-deps \
+              --only-binary :all: --dest "$1" "${@:2}"
+          }
+          pip_get "$platform" "keylark-core==$VERSION" "keylark-core-testing==$VERSION" \
+            || fail "the platform's Python packages, version $VERSION, could not be fetched."
+          npm pack --silent --ignore-scripts --userconfig "$work/npmrc" --cache "$work/npm-cache" --pack-destination "$platform" \
+            "@keylark/core@$VERSION" >/dev/null || fail "the platform's screens package, version $VERSION, could not be fetched."
+          # The kit's command trusts the folder it is given, so the hashes are checked here.
+          printf '%s  %s\n' "$CORE" "keylark_core-$VERSION-py3-none-any.whl" "$TESTING" "keylark_core_testing-$VERSION-py3-none-any.whl" \
+            "$SCREENS" "keylark-core-$VERSION.tgz" > sums
+          (cd "$platform" && sha256sum --check --strict --quiet "$work/sums") || fail "a platform package is not the one platform.json names: its SHA-256 differs."
+          # The newest check, never the pinned release's: a kit on an older platform is checked against today's lists.
+          pip_get "$check" keylark-release-check || fail "the package check could not be fetched."
+          files=("$check"/*)
+          [[ ${#files[@]} -eq 1 && "${files[0]##*/}" =~ ^keylark_release_check-[0-9.]+-py3-none-any\.whl$ ]] || fail "the store gave something else than one package check."
+          read -r sum _ < <(sha256sum "${files[0]}")
+          { echo "check-file=${files[0]##*/}"; echo "check-sha256=$sum"; } >> "$GITHUB_OUTPUT"
+          echo "fetched: the platform $VERSION, and ${files[0]##*/}"
+
+      - name: Hand on the platform
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kit-release-platform
+          path: ${{ runner.temp }}/platform
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Hand on the package check
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kit-release-check
+          path: ${{ runner.temp }}/check
+          retention-days: 1
+          if-no-files-found: error
+
+  build:
+    name: Test and build
+    needs: fetch
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # The kit's code runs here. No token, and nothing this job says is trusted: `check` and `publish` read its files.
+    permissions:
+      contents: read
+    services:
+      redis:
+        image: ghcr.io/valkey-io/valkey:8.0.14-alpine@sha256:2709923c2c861ce9a19198b55af0c702b57652484d33ffd3e51769d12b7090ef
+        ports:
+          - 6379
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      postgres:
+        image: public.ecr.aws/docker/library/postgres:16.16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: kit_test
+        ports:
+          - 5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d kit_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      # The whole history, as the kit's command names the commit the packages are built from.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node-version }}
+          package-manager-cache: false  # what one run's tests wrote never reaches another run
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kit-release-platform
+          path: ${{ runner.temp }}/platform
+
+      - name: Test the kit and build its packages
+        id: build
+        env:
+          KIT: ${{ inputs.kit }}
+          RELEASE: ${{ needs.fetch.outputs.release }}
+          PLATFORM_VERSION: ${{ needs.fetch.outputs.platform-version }}
+          TEST_PG_URL: postgresql+asyncpg://postgres:postgres@localhost:${{ job.services.postgres.ports['5432'] }}/kit_test
+          TEST_REDIS_PORT: ${{ job.services.redis.ports['6379'] }}
+        run: |
+          runner="$RUNNER_TEMP/kit-runner"; out="$RUNNER_TEMP/packages"
+          mkdir "$runner" "$out"
+          unzip -q "$RUNNER_TEMP/platform/keylark_core_testing-$PLATFORM_VERSION-py3-none-any.whl" -d "$runner"
+          cd "$runner"
+          code=0
+          PYTHONPATH="$runner" python3 -m keylark_testing.kit_runner --kit "$KIT" --repo "$GITHUB_WORKSPACE" \
+            --platform "$RUNNER_TEMP/platform" --out "$out" --release "$RELEASE" || code=$?
+          case "$code" in
+            0) ;;
+            1) echo "::error::the kit's tests or its build failed, or a test was skipped that is not on the kit's list. The lines above say which."; exit 1 ;;
+            2) echo "::error::the kit's tests could not start. The lines above say why."; exit 1 ;;
+            *) echo "::error::the kit's command ended with $code."; exit 1 ;;
+          esac
+
+      - name: Keep the packages and the pin
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kit-release-${{ inputs.kit }}
+          path: ${{ runner.temp }}/packages
+          if-no-files-found: error
+
+  check:
+    name: Check the packages
+    needs: [fetch, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions: {}
+    outputs:
+      sums: ${{ steps.files.outputs.sums }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kit-release-${{ inputs.kit }}
+          path: ${{ runner.temp }}/packages
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kit-release-check
+          path: ${{ runner.temp }}/check
+
+      - name: The files are the release's
+        id: files
+        env:
+          KIT: ${{ inputs.kit }}
+          VERSION: ${{ needs.fetch.outputs.version }}
+        run: |
+          python3 -I - <<'PY'
+          import hashlib, json, os, re, stat, sys
+
+          folder, kit, version = os.path.join(os.environ["RUNNER_TEMP"], "packages"), os.environ["KIT"], os.environ["VERSION"]
+
+          def fail(msg):
+              print(f"::error::{msg}")
+              sys.exit(1)
+
+          packages = sorted([f"keylark_kit_{kit}-{version}-py3-none-any.whl", f"keylark_kit_{kit}_testing-{version}-py3-none-any.whl",
+                             f"keylark-kit-{kit}-{version}.tgz"])
+          want = sorted([*packages, "SHA256SUMS", "pin.json"])
+          if sorted(os.listdir(folder)) != want:
+              fail("the kit's command must write exactly these files: " + ", ".join(want) + ".")
+          for name in want:
+              if not stat.S_ISREG(os.lstat(os.path.join(folder, name)).st_mode):
+                  fail(f"{name} is not a plain file.")
+          sums = {}
+          for name in packages:
+              with open(os.path.join(folder, name), "rb") as f:
+                  sums[name] = hashlib.file_digest(f, "sha256").hexdigest()
+          with open(os.path.join(folder, "SHA256SUMS"), encoding="utf-8", errors="replace") as f:
+              said = dict(reversed(m.groups()) for m in (re.fullmatch(r"([0-9a-f]{64}) [ *](\S+)", line) for line in f.read().splitlines()) if m)
+          if {name: said.get(name) for name in packages} != sums:
+              fail("SHA256SUMS does not hold the hashes of the packages beside it.")
+          # The pin is what the platform installs the kit by, so it has to name these very files.
+          try:
+              with open(os.path.join(folder, "pin.json"), encoding="utf-8") as f:
+                  pin = json.load(f)
+              entry = pin["entry"]["package"]
+              named = json.dumps(entry)
+              ok = pin["kit"] == kit and entry["version"] == version and all(value in named for value in sums.values())
+          except (ValueError, KeyError, TypeError):
+              ok = False
+          if not ok:
+              fail("pin.json does not name this kit, this version and the hashes of the three packages.")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write("sums<<END_OF_SUMS\n" + "".join(f"{sums[name]}  {name}\n" for name in packages) + "END_OF_SUMS\n")
+          PY
+
+      - name: The secret scanner, at the version the check asks for
+        env:
+          VERSION: "8.30.1"
+          SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"  # gitleaks:allow
+        run: |
+          tarball="$RUNNER_TEMP/gitleaks.tar.gz"
+          curl -fsSL -o "$tarball" "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/gitleaks_${VERSION}_linux_x64.tar.gz"
+          echo "$SHA256  $tarball" | sha256sum --check --strict -
+          tar -xzf "$tarball" -C "$RUNNER_TEMP" gitleaks
+          echo "GITLEAKS=$RUNNER_TEMP/gitleaks" >> "$GITHUB_ENV"
+
+      # It prints a file, a line and a kind for each finding, never what it found.
+      - name: The packages hold no customer's data and no secret
+        id: read
+        env:
+          KIT: ${{ inputs.kit }}
+          CHECK_FILE: ${{ needs.fetch.outputs.check-file }}
+          CHECK_SHA256: ${{ needs.fetch.outputs.check-sha256 }}
+        run: |
+          # The one `fetch` got, not one the kit's job put in its place.
+          echo "$CHECK_SHA256  $RUNNER_TEMP/check/$CHECK_FILE" | sha256sum --check --strict --quiet - || { echo "::error::the package check is not the one that was fetched."; exit 1; }
+          unzip -q "$RUNNER_TEMP/check/$CHECK_FILE" -d "$RUNNER_TEMP/check-unpacked"
+          mkdir "$RUNNER_TEMP/read"
+          cp "$RUNNER_TEMP/packages"/keylark* "$RUNNER_TEMP/read/"
+          bash "$RUNNER_TEMP/check-unpacked/keylark_release_check/check-packages.sh" --kit "$KIT" --dir "$RUNNER_TEMP/read"
+
+      - name: Write the run summary
+        env:
+          KIT: ${{ inputs.kit }}
+          RELEASE: ${{ needs.fetch.outputs.release }}
+          VERSION: ${{ needs.fetch.outputs.version }}
+          PLATFORM_VERSION: ${{ needs.fetch.outputs.platform-version }}
+          PUBLISH: ${{ needs.fetch.outputs.publish }}
+        run: |
+          next="nothing: only a push to main, or a run started by hand on main, is published"
+          [[ "$PUBLISH" != true ]] || next="to the package store, by this run's Publish job, which says so when it is done"
+          {
+            echo "### ${KIT} ${RELEASE}"
+            echo
+            echo "| | |"
+            echo "|--|--|"
+            echo "| Version | ${VERSION} |"
+            echo "| Built on platform | ${PLATFORM_VERSION} |"
+            echo "| Commit | \`${GITHUB_SHA}\` |"
+            echo "| Next | ${next} |"
+            echo
+            echo "The three packages, their hashes and \`pin.json\` are in the run's artifact \`kit-release-${KIT}\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: Publish
+    needs: [fetch, check]
+    if: needs.fetch.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Never add a step that runs or unpacks the kit's files, or an action that isn't needed: any step here could ask for the
+    # token.
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      # npm 10: its publish sends the upload and reads nothing, and the role cannot read.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
+
+      # Before the sign-in. The list is this workflow's own, from the very commit this run was called at.
+      - name: twine, from its hashed list
+        env:
+          WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          [[ "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::this workflow's own commit is not known."; exit 1; }
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/publish.lock" "https://raw.githubusercontent.com/${WORKFLOW_REPOSITORY}/${WORKFLOW_SHA}/kit-release/publish.lock"
+          python3 -m venv "$RUNNER_TEMP/publish-venv"
+          "$RUNNER_TEMP/publish-venv/bin/pip" install --quiet --disable-pip-version-check --only-binary :all: --require-hashes --no-deps -r "$RUNNER_TEMP/publish.lock"
+          echo "$RUNNER_TEMP/publish-venv/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kit-release-${{ inputs.kit }}
+          path: ${{ runner.temp }}/packages
+
+      - name: The files are the ones the check read
+        id: same
+        env:
+          SUMS: ${{ needs.check.outputs.sums }}
+        run: |
+          [[ "$(grep -cE '^[0-9a-f]{64}  keylark[A-Za-z0-9._-]+$' <<<"$SUMS")" == 3 ]] || { echo "::error::the check named no three packages."; exit 1; }
+          cd "$RUNNER_TEMP/packages"
+          sha256sum --check --strict --quiet - <<<"$SUMS" || { echo "::error::a package is not the one the check read: its SHA-256 differs."; exit 1; }
+
+      - name: Sign in to add packages to the store
+        id: aws
+        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: arn:aws:iam::${{ inputs.aws-account }}:role/proto-package-publish-kit-${{ inputs.kit }}
+          role-session-name: kit-release-${{ github.run_id }}
+          role-duration-seconds: 3600
+          aws-region: ${{ inputs.aws-region }}
+
+      - name: Say what a refused sign-in means
+        if: failure() && steps.aws.outcome == 'failure'
+        env:
+          KIT: ${{ inputs.kit }}
+        run: |
+          echo "::error::the package store did not accept this repository's sign-in to publish. Check that your file calls kit-release at @v1 or an exact v1 tag. If it does, ask Keylark whether this repository (id ${GITHUB_REPOSITORY_ID}) may publish the kit ${KIT}."
+
+      # The token is masked at once. twine gets it as its password and npm in a file that goes when the step ends; it is in
+      # no command line and no output.
+      - name: Publish
+        id: publish
+        env:
+          ACCOUNT: ${{ inputs.aws-account }}
+          REGION: ${{ inputs.aws-region }}
+          KIT: ${{ inputs.kit }}
+          RELEASE: ${{ needs.fetch.outputs.release }}
+          VERSION: ${{ needs.fetch.outputs.version }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+          umask 077
+          dist="$RUNNER_TEMP/packages"; work="$RUNNER_TEMP/publish"
+          mkdir "$work"
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"  # an empty folder: npm reads an .npmrc where it runs
+          endpoint() {
+            aws codeartifact get-repository-endpoint --domain keylark --domain-owner "$ACCOUNT" --repository "kit-$KIT" \
+              --region "$REGION" --format "$1" --query repositoryEndpoint --output text
+          }
+          token="$(aws codeartifact get-authorization-token --domain keylark --domain-owner "$ACCOUNT" --region "$REGION" \
+            --duration-seconds 3600 --query authorizationToken --output text)"
+          printf '::add-mask::%s\n' "$token"
+          [[ -n "$token" && "$token" != None ]] || fail "the package store gave no token."
+          pypi="$(endpoint pypi)"
+          npm_registry="$(endpoint npm)"; npm_registry="${npm_registry%/}/"
+          taken="If this commit was published before, the store has these packages already. It never takes other bytes under a version it has."
+          # A wheel that is there with the same bytes is accepted, so a run that stopped halfway can be started again.
+          for wheel in "keylark_kit_${KIT}-${VERSION}-py3-none-any.whl" "keylark_kit_${KIT}_testing-${VERSION}-py3-none-any.whl"; do
+            TWINE_USERNAME=aws TWINE_PASSWORD="$token" TWINE_REPOSITORY_URL="$pypi" \
+              twine upload --non-interactive --disable-progress-bar "$dist/$wheel" || fail "$wheel was not published. $taken"
+          done
+          printf '@keylark:registry=%s\n//%s:_authToken=%s\n' "$npm_registry" "${npm_registry#*://}" "$token" > npmrc
+          npm publish --userconfig "$work/npmrc" --ignore-scripts "$dist/keylark-kit-${KIT}-${VERSION}.tgz" \
+            || fail "keylark-kit-${KIT}-${VERSION}.tgz was not published. $taken"
+          echo "Published the kit ${KIT} ${VERSION} (${RELEASE}): two Python packages and one npm package." | tee -a "$GITHUB_STEP_SUMMARY"

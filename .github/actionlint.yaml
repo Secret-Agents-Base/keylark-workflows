@@ -1,0 +1,6 @@
+# actionlint 1.7.12 doesn't know these two yet. GitHub documents them in its contexts reference, for a called workflow that
+# needs a file of its own.
+paths:
+  .github/workflows/kit-release.yml:
+    ignore:
+      - 'property "workflow_(repository|sha)" is not defined in object type'
