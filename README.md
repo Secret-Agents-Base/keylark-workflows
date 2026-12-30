@@ -154,6 +154,42 @@ Otherwise the version you went back from can go live again.
 | `version` | The app's version, from its manifest. |
 | `tag` | The image's tag in the registry, `<version>-<run id>-<attempt>`. Empty when nothing was published. |
 
+## Publish a kit (Keylark's own only)
+
+`kit-release` is for the repositories of Keylark's own kits. It doesn't serve a customer's repository yet.
+
+```yaml
+name: release
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  release:
+    permissions:
+      contents: read
+      id-token: write
+    uses: Secret-Agents-Base/keylark-workflows/.github/workflows/kit-release.yml@v1
+    with:
+      kit: example                  # the kit's id, one word
+      node-version: "26.13.1"       # the Node version of the platform release the kit is built on
+      aws-account: "123456789012"   # the package store's; keep the quotes
+      aws-region: us-east-1
+```
+
+The repository's `platform.json` names the platform release the kit is built on, with the version and the SHA-256 of its
+three packages: `{"release", "version", "sha256": {"core", "testing", "screens"}}`. Each run:
+
+1. fetches those packages and checks their hashes, and fetches the newest package check;
+2. runs the platform's kit command, with PostgreSQL and Redis beside it. It tests the kit and builds its two Python
+   packages and its npm package. This job has no token;
+3. checks the packages for customers' data and secrets, in another job with no token;
+4. on `main`, publishes the three files that were checked. Nothing published is ever changed or deleted.
+
+The release's name comes from the commit: `vYYYY.MM.DD` by its UTC day, then `.2`, `.3` for later merges that day. A
+second run for the same commit has the same name. The run's artifact `kit-release-<kit>` holds the packages and `pin.json`,
+which the platform installs the kit by.
+
 ## Versions
 
 - `@v1` moves forward with every fix and every addition that keeps your file working. Most callers use it.
