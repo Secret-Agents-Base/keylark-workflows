@@ -152,7 +152,7 @@ jobs:
 
       - name: Sign in to read the package store
         id: aws
-        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: arn:aws:iam::${{ inputs.aws-account }}:role/proto-package-test-kit-${{ inputs.kit }}
           role-session-name: kit-release-${{ github.run_id }}
@@ -471,7 +471,7 @@ jobs:
 
       - name: Sign in to add packages to the store
         id: aws
-        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: arn:aws:iam::${{ inputs.aws-account }}:role/proto-package-publish-kit-${{ inputs.kit }}
           role-session-name: kit-release-${{ github.run_id }}
